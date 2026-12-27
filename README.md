@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/banner.webp" alt="Mixer: headset or speakers in one click, and a volume for every app"></p>
 
-<p align="center"><b><a href="https://github.com/matisseduffield/mixer/releases/latest/download/Mixer.exe">Download for Windows</a></b><br>
+<p align="center"><a href="https://github.com/matisseduffield/mixer/releases/latest/download/Mixer.exe"><img src="docs/download.webp" width="260" alt="Download for Windows"></a><br>
 <sub>One small program. No installer, no account, nothing online.</sub></p>
 
 - **Switch** where sound comes out and which microphone is used, right in the popup. Double-click the icon to swap your two favourites.
@@ -8,7 +8,7 @@
 - **Shortcuts** to open Mixer, swap the output or mute the microphone.
 - **Name your devices,** and choose which ones and which apps show up.
 
-<p align="center"><img src="docs/settings.png" width="760" alt="Mixer's settings"></p>
+<p align="center"><img src="docs/output.webp" width="33.33%" align="top" alt="Outputs: Headset or speakers"><img src="docs/input.webp" width="33.33%" align="top" alt="Microphones: Switch or turn up"><img src="docs/mute.webp" width="33.33%" align="top" alt="Mute: Click an app's logo"><img src="docs/apps.webp" width="100%" align="top" alt="Your apps: Hide the ones you never touch"></p>
 
 Windows may warn the first time, because the program isn't signed: choose **More info**, then **Run anyway**.
 
@@ -19,3 +19,14 @@ With Rust 1.95 or newer: `cargo build --release`. More in the [notes](docs/notes
 ## Licence
 
 [MIT](LICENSE). App logos belong to their owners. Other people's code is listed in [THIRD-PARTY.txt](THIRD-PARTY.txt).
+
+<br>
+
+<p align="center"><sub>More small apps for the taskbar</sub><br>
+<a href="https://github.com/matisseduffield/stash"><img src="https://raw.githubusercontent.com/matisseduffield/stash/main/assets/icon.png" width="48" title="Stash" alt="Stash: passwords and codes"></a>
+<a href="https://github.com/matisseduffield/charge"><img src="https://raw.githubusercontent.com/matisseduffield/charge/main/assets/icon.png" width="48" title="Charge" alt="Charge: battery levels"></a>
+<a href="https://github.com/matisseduffield/swap"><img src="https://raw.githubusercontent.com/matisseduffield/swap/main/assets/icon.png" width="48" title="Swap" alt="Swap: Steam accounts"></a>
+<a href="https://github.com/matisseduffield/clips"><img src="https://raw.githubusercontent.com/matisseduffield/clips/main/assets/icon.png" width="48" title="Clips" alt="Clips: clipboard history"></a>
+<a href="https://github.com/matisseduffield/scenes"><img src="https://raw.githubusercontent.com/matisseduffield/scenes/main/assets/icon.png" width="48" title="Scenes" alt="Scenes: sound, screens and apps"></a>
+<a href="https://github.com/matisseduffield/tidy"><img src="https://raw.githubusercontent.com/matisseduffield/tidy/main/assets/icon.png" width="48" title="Tidy" alt="Tidy: drives and startup"></a>
+<a href="https://github.com/matisseduffield/snap"><img src="https://raw.githubusercontent.com/matisseduffield/snap/main/assets/icon.png" width="48" title="Snap" alt="Snap: screenshots"></a></p>
