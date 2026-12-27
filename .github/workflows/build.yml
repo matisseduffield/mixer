@@ -22,6 +22,12 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal; rustup default stable
       - uses: Swatinem/rust-cache@v2
+      # Windows' own setting for animations, which these machines have off. Some tests look at things moving.
+      - name: Turn animations on
+        shell: pwsh
+        run: |
+          Add-Type -Namespace Win -Name Ui -MemberDefinition '[DllImport("user32.dll", SetLastError = true)] public static extern bool SystemParametersInfo(uint action, uint param, System.IntPtr value, uint flags);'
+          if (-not [Win.Ui]::SystemParametersInfo(0x1043, 0, [IntPtr]1, 0)) { throw "couldn't turn them on" }
       - run: cargo test --locked --workspace
       - name: Draw the pictures
         shell: bash
