@@ -1,15 +1,22 @@
 # Notes on Mixer
 
-## Using it
+Headset or speakers in one click, and a volume for each program, from an icon on the Windows taskbar. One program, no installer,
+nothing online: it only talks to this PC. Written in Rust.
 
-- **Click** the icon for the popup. **Click it with the wheel** to go to the other output without opening anything. **Right-click**
-  for the outputs that aren't on the switch, Choose outputs, Start with Windows and Quit.
-- The icon shows where the sound goes. In the popup that side of the switch is lit. If it's on neither side, such as one of
-  SteelSeries Sonar's, a line under the switch names it. That stays until the popup closes, and a click on it goes back there.
+- **Click** the icon for the popup. At its top are two buttons: where sound comes out, and where it goes in. Each opens a list to choose
+  from, with a slider at its foot: for all sound, or for the microphone. Under them is a row for each program.
+- **Double-click** the icon to go to the other of two favourites; the popup shows it. A click with the wheel does that without opening
+  anything, but the Smooth taskbar (0.5.0) doesn't pass that click on. **Right-click** for the settings, Windows' own, and Quit.
+- The icon shows where the sound goes, and a crossed-out microphone while that's muted.
 - Rows are programs that play, or did in the last half hour, the latest first. If there are none, it's whatever could play, and
   without any of those it's the volume of everything. Six are in view; with more, the wheel over the logos goes through them.
 - Click a logo to mute. The wheel over a slider changes it by 2, a double-click makes it 100.
 - The lighter part of the blue is how loud it is right now.
+- Small sounds when something is switched or muted are off until they're turned on in the settings. They're made in `src/chime.rs`, and
+  Mixer leaves itself out of its own list of programs that play.
+- **Settings**: the two favourites, a name and a drawing for each device and which are in the lists, which programs show up and for how
+  long, how the popup looks, and shortcuts that open Mixer, swap the output or mute the microphone. What's rarely needed is behind
+  Advanced options.
 - Nothing runs while it's closed, except one look when a program has been quiet for half an hour, and a few tries if Windows' sound
   isn't there. Windows says when something changes. How loud things are is only asked while it's open.
 
@@ -19,20 +26,34 @@
   could break it. Then a row says so and opens Windows' own sound settings.
 - Programs that chose an output themselves stay there, and so do some older ones until they're started again. Pointing at the row
   says where one plays, if that isn't the chosen output.
-- Windows keeps a volume for each program on each output, so sliders can move when the output changes.
-- Calls go along with the switch. If they went elsewhere before, as with SteelSeries Sonar's Gaming and Chat, they go there again
+- Windows keeps a volume for each program on each output, so sliders can move when the output changes. A program that plays on two at
+  once, such as Discord with a call, is turned down on both, and mute counts everywhere.
+- Games from Steam have the name that Steam's own files give them (`steam_name` in `sound.rs`).
+- Calls go along with the output, unless the settings say they stay. If they went elsewhere before, as with SteelSeries Sonar's Gaming and Chat, they go there again
   when that output is chosen again (`calls` in what's kept).
-- SteelSeries Sonar's own outputs aren't put on the switch by themselves, only by hand. Using a real one goes around Sonar.
+- What SteelSeries Sonar plays into, and which microphone it takes, is asked from Sonar itself, on this PC only (`src/sonar.rs`): it has
+  a small server for its own window. Nothing is ever changed there. If it doesn't answer, the lists say "Sonar" and no more. Choosing a
+  real output goes around Sonar.
+- A monitor whose sound is off in Windows is in the list, dimmed. Pressing it opens Windows' settings, as only those can turn it on.
 
 ## Where things are
 
-- `src/sound.rs` is all that talks to Windows about sound. `src/mix.rs` decides what's shown, `src/app.rs` draws it.
-- The two outputs on the switch are in `%APPDATA%\Mixer\mixer.json`. `MIXER_DIR` puts that somewhere else, for testing.
+- `src/sound.rs` is all that talks to Windows about sound. `src/mix.rs` decides what's shown, `src/app.rs` draws the popup and
+  `src/app/settings.rs` the settings, from the same parts as Swap's (`src/app/parts.rs`).
+- Everything that's kept is in `%APPDATA%\Mixer\mixer.json`. `MIXER_DIR` puts that somewhere else, for testing.
 - `popup/` is shared with Charge. Newer here than in Charge 0.2.0: the click with the wheel, `open_page`, and Windows can no longer
   draw a title bar over the popup for a moment (`all_of_it` in `platform.rs`). Also `Event::Closed`, `motion::drift` for the loudness,
   Ctrl and plus no longer enlarge it, and `--quit` waits until the old copy is gone.
+- A bar that starts after Mixer, as Smooth does, can miss the icon. So it's put there again a few times in the first two minutes, after a
+  bar says it's new, and when a program starts or stops playing (`check_icon`, from Charge 0.2.2).
 - Logos are some of Stash's (`assets/logos.txt`). Other programs show their own icon.
 - `Mixer.exe --quit` stops the copy that's running, for putting in a new version.
+
+## Windows' own taskbar, and others
+
+`popup/src/taskbar.rs` finds out whose bar is in use. With Windows' own the popup stays 8 px from it, also on a small screen, from under the ^ arrow, and with a bar that hides by itself or sits on another edge. White parts of the icon turn dark on a light bar. If the icon is under the ^ arrow, one message says so, once ever (`tip-shown` beside the settings). With another bar, such as Smooth, none of that counts: the popup stands on the bar and the icon stays as it was.
+
+`popup/src/watch.rs`: a popup that Windows never gave the focus goes when someone clicks beside it or another program comes to the front. It looks only until it has the focus or is closed.
 
 ## Building
 
@@ -41,16 +62,18 @@
 `cargo run --example probe` lists outputs and programs and changes nothing. `cargo run --example real` turns the program that's
 playing down and mutes it, and puts it back; with `switch` behind it, it goes to each real output and back as well.
 
+`cargo build --example player` makes a program that plays something too soft to hear on the outputs it's told: `player 60 Gaming Chat`.
+A copy called `Discord.exe` is Discord to Windows. To run a second Mixer next to the real one, change `NAME` in `src/lib.rs`.
+
 `MIXER_PICTURES=<folder> cargo test pictures -- --ignored` draws every page into that folder without a window.
 
-Made-up programs in the real window: `cargo build --features pretend`, then set `MIXER_PRETEND` to something like
-`discord:64 spotify:28x steam:80`, an x being muted.
+Made-up programs, outputs and microphones in a real window: `cargo build --release --features pretend`. It's called MixerFilm to
+Windows, keeps its things in `data` beside it, and changes nothing about the real sound; only its own small sounds are real. Other
+programs: set `MIXER_PRETEND` to something like `discord:64 spotify:28x steam:80`, an x being muted.
 
 If the gnu toolchain finds no matching linker, LLVM-MinGW works when it's told outright:
 `RUSTFLAGS="-C link-self-contained=yes -C linker=<llvm-mingw>/bin/x86_64-w64-mingw32-clang.exe -C dlltool=<llvm-mingw>/bin/x86_64-w64-mingw32-dlltool.exe"`.
 
 `cargo run --example make_icon` draws the icon again.
 
-## Logos
-
-They come from Dashboard Icons (Apache-2.0), SVG Logos and Simple Icons (CC0), and belong to their owners.
+Font: Inter (SIL Open Font License, see `popup/FONT-LICENSE.txt`).

@@ -3,9 +3,12 @@
 <p align="center"><b><a href="https://github.com/matisseduffield/mixer/releases/latest/download/Mixer.exe">Download for Windows</a></b><br>
 <sub>One small program. No installer, no account, nothing online.</sub></p>
 
-- **Switch** between headset and speakers in the popup, or click the icon with the mouse wheel.
+- **Switch** where sound comes out and which microphone is used, right in the popup. Double-click the icon to swap your two favourites.
 - **Set a volume** for each app that's playing. Click its logo to mute it.
-- **Right-click** for other outputs and Start with Windows.
+- **Shortcuts** to open Mixer, swap the output or mute the microphone.
+- **Name your devices,** and choose which ones and which apps show up.
+
+<p align="center"><img src="docs/settings.png" width="760" alt="Mixer's settings"></p>
 
 Windows may warn the first time, because the program isn't signed: choose **More info**, then **Run anyway**.
 

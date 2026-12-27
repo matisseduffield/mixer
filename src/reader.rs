@@ -3,9 +3,9 @@
 
 use mixer::{
     drawing,
-    keep::Kept,
+    keep::{Kept, Prefs},
     mix::{App, Kind, State},
-    sound::Ask,
+    sound::{Ask, Rules},
 };
 use popup::platform::{self, Picture};
 use std::{
@@ -35,7 +35,18 @@ impl Reader {
             let last = Mutex::new(None);
             source(state.clone(), calls, move |calls| changed(take(&state, &kept, &shown, &last, &file, calls)))
         };
-        Self { state, kept, file, shown, ask }
+        let reader = Self { state, kept, file, shown, ask };
+        reader.tell_rules();
+        reader
+    }
+
+    pub fn tell_rules(&self) {
+        let prefs = self.prefs();
+        self.ask(Ask::Rules(Rules { stays: prefs.stays, calls_along: prefs.calls_along }));
+    }
+
+    pub fn prefs(&self) -> Prefs {
+        self.kept.lock().unwrap().prefs.clone()
     }
 
     pub fn ask(&self, ask: Ask) {
@@ -63,7 +74,7 @@ impl Reader {
     pub fn still(file: PathBuf, state: State) -> (Self, mpsc::Receiver<Ask>) {
         let (ask, asked) = mpsc::channel();
         let mut kept = Kept::default();
-        kept.fill(&state.outputs);
+        kept.fill(&state);
         (Self { state: Arc::new(Mutex::new(state)), kept: Arc::new(Mutex::new(kept)), file, shown: Default::default(), ask }, asked)
     }
 }
@@ -72,10 +83,16 @@ impl Reader {
 /// only how loud things are, which is thirty times a second while something plays.
 fn take(state: &Mutex<State>, kept: &Mutex<Kept>, shown: &Mutex<Option<(Kind, String)>>, last: &Mutex<Option<State>>, file: &Path, calls: &BTreeMap<String, String>) -> bool {
     let fresh = state.lock().unwrap().clone();
-    let louder = last.lock().unwrap().replace(fresh.clone()).is_some_and(|before| only_louder(&before, &fresh));
+    let before = last.lock().unwrap().replace(fresh.clone());
+    let louder = before.as_ref().is_some_and(|before| only_louder(before, &fresh));
+    // It's awake now anyway, so an icon that a bar lost doesn't stay away for long. Not while a slider moves, though.
+    let plays = |state: &State| (state.outputs.clone(), state.current.clone(), state.apps.iter().map(|app| (app.key.clone(), app.playing)).collect::<Vec<_>>());
+    if !louder && before.is_none_or(|before| plays(&before) != plays(&fresh)) {
+        platform::check_icon();
+    }
     if !louder {
         let mut kept = kept.lock().unwrap();
-        if kept.fill(&fresh.outputs) || kept.calls != *calls {
+        if kept.fill(&fresh) || kept.calls != *calls {
             kept.calls = calls.clone();
             let _ = kept.save(file);
         }
@@ -86,10 +103,14 @@ fn take(state: &Mutex<State>, kept: &Mutex<Kept>, shown: &Mutex<Option<(Kind, St
 }
 
 /// Brings the icon up to date, if it isn't. Both threads do, so `shown` is held all the while: whoever comes last is right.
-/// Always locked in this order: `shown`, `state`, `kept`.
+/// Always locked in this order: `shown`, `kept`, `state`.
 fn follow(state: &Mutex<State>, kept: &Mutex<Kept>, shown: &Mutex<Option<(Kind, String)>>) {
     let mut shown = shown.lock().unwrap();
-    let now = icon(&state.lock().unwrap(), &kept.lock().unwrap());
+    let kept = kept.lock().unwrap();
+    let mut now = state.lock().unwrap().clone();
+    kept.prefs.dress(&mut now);
+    drop(kept);
+    let now = icon(&now);
     if shown.as_ref() != Some(&now) {
         show_icon(&now);
         *shown = Some(now);
@@ -99,19 +120,23 @@ fn follow(state: &Mutex<State>, kept: &Mutex<Kept>, shown: &Mutex<Option<(Kind, 
 /// Whether nothing but the loudness is different.
 fn only_louder(a: &State, b: &State) -> bool {
     let quiet = |app: &App| App { peak: 0.0, ..app.clone() };
-    (&a.outputs, &a.current, a.whole, a.refused) == (&b.outputs, &b.current, b.whole, b.refused) && a.apps.iter().map(quiet).eq(b.apps.iter().map(quiet))
+    (&a.outputs, &a.current, &a.mics, &a.mic, a.whole, a.talk, a.refused) == (&b.outputs, &b.current, &b.mics, &b.mic, b.whole, b.talk, b.refused) && a.apps.iter().map(quiet).eq(b.apps.iter().map(quiet))
 }
 
 /// The drawing on the bar and the words when pointing at it: where the sound goes.
-fn icon(state: &State, kept: &Kept) -> (Kind, String) {
+fn icon(state: &State) -> (Kind, String) {
+    // Whoever is muted wants to know.
+    if state.mic.is_some() && state.talk.muted {
+        return (Kind::Mic, "Microphone muted".into());
+    }
     let Some(output) = state.chosen() else { return (Kind::Speakers, "No sound output".into()) };
-    let half = kept.switch.iter().flatten().find(|half| half.find(&state.outputs).is_some_and(|o| o.id == output.id));
-    (half.map_or(output.kind, |half| half.kind), output.name.clone())
+    let face = state.face(output);
+    (face.kind, if face.under.is_empty() { face.name } else { format!("{} · {}", face.name, face.under) })
 }
 
 fn show_icon((kind, words): &(Kind, String)) {
     let size = platform::icon_size();
-    platform::set_icon(Picture { size, dots: drawing::dots(&drawing::of(*kind), size, 0.86, 2.0, [255; 3]) }, words.clone());
+    platform::set_icon(Picture { size, dots: drawing::dots(&if *kind == Kind::Mic { drawing::muted() } else { drawing::of(*kind) }, size, 0.86, 2.0, [255; 3]) }, words.clone());
 }
 
 #[cfg(not(feature = "pretend"))]
@@ -120,8 +145,8 @@ use mixer::sound::start as source;
 /// Programs from `MIXER_PRETEND`, such as "discord:64 spotify:28 steam:80", with an x behind it for a muted one, on made-up outputs.
 #[cfg(feature = "pretend")]
 fn source(state: Arc<Mutex<State>>, calls: BTreeMap<String, String>, changed: impl Fn(&BTreeMap<String, String>) + Send + 'static) -> mpsc::Sender<Ask> {
-    use mixer::mix::{Output, Whole};
-    let text = std::env::var("MIXER_PRETEND").unwrap_or_else(|_| "discord:64 spotify:28 steam:80".into());
+    use mixer::mix::Whole;
+    let text = std::env::var("MIXER_PRETEND").unwrap_or_else(|_| "discord:64 spotify:42 steam:80 chrome:55".into());
     let apps = text
         .split_whitespace()
         .map(|word| {
@@ -129,15 +154,35 @@ fn source(state: Arc<Mutex<State>>, calls: BTreeMap<String, String>, changed: im
             App { key: format!("{name}.exe"), name: name[..1].to_uppercase() + &name[1..], path: String::new(), volume: volume.trim_end_matches('x').parse().unwrap_or(100), muted: volume.ends_with('x'), playing: true, elsewhere: None, peak: 0.0 }
         })
         .collect();
-    let output = |id: &str, name: &str, kind| Output { id: id.into(), name: name.into(), kind, made_up: false };
-    let outputs = vec![output("a", "Studio Headphones", Kind::Headset), output("b", "Desk Speakers", Kind::Speakers), output("c", "Living Room TV", Kind::Screen), output("d", "Travel Buds", Kind::Earbuds)];
-    *state.lock().unwrap() = State { outputs, current: Some("a".into()), apps, whole: Whole { volume: 70, muted: false }, refused: std::env::var_os("MIXER_REFUSED").is_some() };
+    let (outputs, mics) = mixer::mix::made_up_devices();
+    *state.lock().unwrap() = State { outputs, current: Some("sonar".into()), mics, mic: Some("sonar mic".into()), apps, whole: Whole { volume: 70, muted: false }, talk: Whole { volume: 85, muted: false }, refused: std::env::var_os("MIXER_REFUSED").is_some(), every: false };
     changed(&calls);
     let (ask, asked) = mpsc::channel();
     std::thread::spawn(move || {
-        while let Ok(ask) = asked.recv() {
-            if let Ask::Output(id) = ask {
-                state.lock().unwrap().current = Some(id);
+        let (since, mut watched) = (std::time::Instant::now(), false);
+        loop {
+            // While somebody looks, everything plays: some louder than others, and none of it steady.
+            let ask = if watched { asked.recv_timeout(std::time::Duration::from_millis(33)) } else { asked.recv().map_err(Into::into) };
+            let ask = match ask {
+                Ok(ask) => ask,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let now = since.elapsed().as_secs_f32();
+                    for (at, app) in state.lock().unwrap().apps.iter_mut().enumerate() {
+                        let at = at as f32;
+                        let beat = (now * (5.0 + 1.7 * at)).sin().abs() * (now * (1.3 + 0.4 * at) + at).sin().abs();
+                        app.peak = if app.muted { 0.0 } else { 0.08 + 0.55 * beat };
+                    }
+                    changed(&calls);
+                    continue;
+                }
+            };
+            match ask {
+                Ask::Watch(on) => watched = on,
+                Ask::Output(id) => state.lock().unwrap().current = Some(id),
+                Ask::Input(id) => state.lock().unwrap().mic = Some(id),
+                Ask::TalkMute(on) => state.lock().unwrap().talk.muted = on,
+                _ => {}
             }
             changed(&calls);
         }
@@ -167,7 +212,7 @@ mod tests {
     }
     #[test]
     fn the_icon_comes_back_every_time_windows_refuses() {
-        let output = |id: &str, name: &str, kind| Output { id: id.into(), name: name.into(), kind, made_up: false };
+        let output = Output::new;
         let file = std::env::temp_dir().join(format!("mixer-reader-{}.json", std::process::id()));
         let (state, kept, shown, last) = (Mutex::new(State::default()), Mutex::new(Kept::default()), Mutex::new(None), Mutex::new(None));
         let hear = || take(&state, &kept, &shown, &last, &file, &BTreeMap::new());
@@ -178,10 +223,10 @@ mod tests {
         for _ in 0..2 {
             state.lock().unwrap().current = Some("b".into());
             follow(&state, &kept, &shown);
-            assert_eq!(*shown.lock().unwrap(), Some((Kind::Speakers, "Desk".into())));
+            assert_eq!(*shown.lock().unwrap(), Some((Kind::Speakers, "Desk · Speakers".into())));
             state.lock().unwrap().current = Some("a".into());
             hear();
-            assert_eq!(*shown.lock().unwrap(), Some((Kind::Headset, "Phones".into())));
+            assert_eq!(*shown.lock().unwrap(), Some((Kind::Headset, "Headset · Phones".into())));
         }
         let _ = std::fs::remove_file(file);
     }

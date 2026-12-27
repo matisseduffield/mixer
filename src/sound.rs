@@ -1,7 +1,10 @@
 //! Windows' own sound: which outputs there are, which programs play on them and how loud. One thread does all of it. It sleeps
 //! until Windows says something changed or somebody asks something, and only looks at how loud things are while the popup is open.
 
-use crate::mix::{self, Kind, Output, State, Stream, Whole};
+use crate::{
+    mix::{self, Kind, Output, State, Stream, Whole},
+    sonar::{self, Routes},
+};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, mpsc},
@@ -24,12 +27,34 @@ pub enum Ask {
     /// The popup opened or closed.
     Watch(bool),
     Output(String),
+    Input(String),
     Volume(String, u8),
     Mute(String, bool),
     WholeVolume(u8),
     WholeMute(bool),
+    /// The microphone's.
+    TalkVolume(u8),
+    TalkMute(bool),
+    Rules(Rules),
     /// Windows said that something changed.
     Look,
+    /// Sonar said where it sends things.
+    Sonar(Routes),
+}
+
+/// What the settings say about how things are done.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rules {
+    /// How long a program that has gone quiet stays, in seconds.
+    pub stays: u64,
+    /// Whether calls go along to another output.
+    pub calls_along: bool,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self { stays: mix::STAYS, calls_along: true }
+    }
 }
 
 /// Goes along with every change made here, so that Windows' message about it can be told apart.
@@ -54,7 +79,7 @@ unsafe trait IPolicyConfig: IUnknown {
 const POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 
 /// Hears from Windows. It only passes on that there's something to look at: these calls come on Windows' own threads.
-#[implement(IMMNotificationClient, IAudioSessionNotification, IAudioSessionEvents)]
+#[implement(IMMNotificationClient, IAudioSessionNotification, IAudioSessionEvents, IAudioEndpointVolumeCallback)]
 struct Ear(mpsc::Sender<Ask>);
 
 impl Ear {
@@ -79,6 +104,12 @@ impl IMMNotificationClient_Impl for Ear_Impl {
     }
     fn OnPropertyValueChanged(&self, _: &PCWSTR, key: &PROPERTYKEY) -> Result<()> {
         if *key == PKEY_Device_FriendlyName { self.look() } else { Ok(()) }
+    }
+}
+
+impl IAudioEndpointVolumeCallback_Impl for Ear_Impl {
+    fn OnNotify(&self, what: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
+        if unsafe { what.as_ref() }.is_some_and(|what| what.guidEventContext == OURS) { Ok(()) } else { self.look() }
     }
 }
 
@@ -126,6 +157,19 @@ impl Drop for Place {
     }
 }
 
+/// The microphone in use. It's listened to, as the icon says when it's muted.
+struct Talk {
+    id: String,
+    whole: IAudioEndpointVolume,
+    ear: IAudioEndpointVolumeCallback,
+}
+
+impl Drop for Talk {
+    fn drop(&mut self) {
+        let _ = unsafe { self.whole.UnregisterControlChangeNotify(&self.ear) };
+    }
+}
+
 struct Session {
     stream: Stream,
     control: IAudioSessionControl2,
@@ -157,6 +201,13 @@ fn property(device: &IMMDevice, key: &PROPERTYKEY) -> String {
     unsafe { device.OpenPropertyStore(STGM_READ).and_then(|store| store.GetValue(key)) }.map(|value| value.to_string()).unwrap_or_default()
 }
 
+fn described_output(device: &IMMDevice) -> Result<Output> {
+    let id = text(unsafe { device.GetId()? });
+    let full = property(device, &PKEY_Device_FriendlyName);
+    let kind = Kind::guess(property(device, &PKEY_AudioEndpoint_FormFactor).parse().unwrap_or(1), &full);
+    Ok(Output { made_up: mix::is_made_up(&full), ..Output::new(&id, &mix::short_name(&full), kind) })
+}
+
 /// Turns `\Device\HarddiskVolume3\...` into `C:\...`.
 fn on_a_drive(path: &str) -> String {
     for letter in 'A'..='Z' {
@@ -178,6 +229,10 @@ fn path_in(instance: &str) -> Option<&str> {
     instance.split('|').nth(1)?.rsplit_once("%b").map(|(path, _)| path).filter(|path| path.starts_with('\\'))
 }
 
+fn is_this(path: &str) -> bool {
+    std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().eq_ignore_ascii_case(path))
+}
+
 /// The file of the program that a session belongs to.
 fn program(control: &IAudioSessionControl2, instance: &str) -> String {
     if let Some(path) = path_in(instance) {
@@ -192,11 +247,27 @@ fn program(control: &IAudioSessionControl2, instance: &str) -> String {
     }
 }
 
-/// What a program calls itself, or its file's name without the ending.
+/// What Steam calls a game, as the game itself often doesn't say: PUBG's file is only "TslGame". It's in a small file of Steam's
+/// own next to the games, `appmanifest_578080.acf`, which has the game's folder and its name.
+fn steam_name(path: &str) -> Option<String> {
+    // Lowering only plain letters leaves everything in its place.
+    let at = path.to_ascii_lowercase().rfind("\\steamapps\\common\\")?;
+    let (apps, folder) = (&path[..at + "\\steamapps".len()], path[at + "\\steamapps\\common\\".len()..].split_once('\\')?.0);
+    let said = |text: &str, what: &str| {
+        let line = text.lines().find_map(|line| line.trim().strip_prefix(what))?;
+        line.trim().strip_prefix('"')?.strip_suffix('"').map(str::to_owned)
+    };
+    let files = std::fs::read_dir(apps).ok()?.flatten().filter(|file| file.file_name().to_str().is_some_and(|name| name.starts_with("appmanifest_") && name.ends_with(".acf")));
+    let games = files.filter_map(|file| std::fs::read_to_string(file.path()).ok()).filter(|text| said(text, "\"installdir\"").is_some_and(|there| there.eq_ignore_ascii_case(folder)));
+    // An extra part of a game, such as its multiplayer, may be in the same folder under a longer name.
+    games.filter_map(|text| said(&text, "\"name\"")).map(|name| name.replace(['®', '™'], "")).filter(|name| !name.is_empty()).min_by_key(|name| name.chars().count())
+}
+
+/// What Steam calls it if it's a game of theirs, what it calls itself, or its file's name without the ending.
 pub fn program_name(path: &str) -> String {
     let file = path.rsplit('\\').next().unwrap_or(path);
     let plain = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file).to_owned();
-    described(path).filter(|name| !name.is_empty() && name.chars().count() <= 40).unwrap_or(plain)
+    steam_name(path).or_else(|| described(path)).filter(|name| !name.is_empty() && name.chars().count() <= 40).unwrap_or(plain)
 }
 
 fn described(path: &str) -> Option<String> {
@@ -220,6 +291,11 @@ fn described(path: &str) -> Option<String> {
     }
 }
 
+/// How loud a whole output or microphone is, if it's still there.
+fn level(of: &IAudioEndpointVolume) -> Option<Whole> {
+    unsafe { Some(Whole { volume: mix::percent(of.GetMasterVolumeLevelScalar().ok()?), muted: of.GetMute().ok()?.as_bool() }) }
+}
+
 struct Sound {
     devices: IMMDeviceEnumerator,
     ear: mpsc::Sender<Ask>,
@@ -227,14 +303,28 @@ struct Sound {
     /// By Windows' own name for each. In order, so that of two that are alike it's always the same one that speaks for a program.
     sessions: BTreeMap<String, Session>,
     names: HashMap<String, String>,
+    talk: Option<Talk>,
+    rules: Rules,
     /// Where calls went, see `Kept::calls`.
     calls: BTreeMap<String, String>,
     begun: Instant,
+    /// Seconds that a test skips. Going back in time instead fails on a PC that was only just switched on.
+    #[cfg(test)]
+    skipped: u64,
     refused: bool,
     /// An output is there but couldn't be listened to, as when Windows' sound is only just starting.
     trouble: bool,
     /// Made anew each time. Tests have their own, so that they never change this PC's output.
     policy: fn() -> Result<IPolicyConfig>,
+    routes: Routes,
+    /// Everything there was the last time, to ask Sonar again when that changes. Tests don't ask the real one.
+    before: Vec<String>,
+    ask_sonar: fn(mpsc::Sender<Ask>),
+}
+
+/// It may take a moment, and nothing waits for it.
+fn ask_sonar(tell: mpsc::Sender<Ask>) {
+    std::thread::spawn(move || sonar::ask().map(|routes| tell.send(Ask::Sonar(routes))));
 }
 
 impl Sound {
@@ -246,16 +336,28 @@ impl Sound {
             // For as long as the program runs.
             devices.RegisterEndpointNotificationCallback(&hears)?;
             std::mem::forget(hears);
-            Ok(Self::on(devices, ear, calls, || CoCreateInstance(&POLICY_CONFIG, None, CLSCTX_ALL)))
+            Ok(Self { ask_sonar, ..Self::on(devices, ear, calls, || CoCreateInstance(&POLICY_CONFIG, None, CLSCTX_ALL)) })
         }
     }
 
     fn on(devices: IMMDeviceEnumerator, ear: mpsc::Sender<Ask>, calls: BTreeMap<String, String>, policy: fn() -> Result<IPolicyConfig>) -> Self {
-        Self { devices, ear, places: HashMap::new(), sessions: BTreeMap::new(), names: HashMap::new(), calls, begun: Instant::now(), refused: false, trouble: false, policy }
+        Self { devices, ear, places: HashMap::new(), sessions: BTreeMap::new(), names: HashMap::new(), talk: None, rules: Rules::default(), calls, begun: Instant::now(), #[cfg(test)] skipped: 0, refused: false, trouble: false, policy, routes: Routes::new(), before: Vec::new(), ask_sonar: |_| () }
+    }
+
+    /// In seconds since the start.
+    fn now(&self) -> u64 {
+        let now = self.begun.elapsed().as_secs();
+        #[cfg(test)]
+        let now = now + self.skipped;
+        now
     }
 
     fn default(&self, role: ERole) -> Option<String> {
-        unsafe { self.devices.GetDefaultAudioEndpoint(eRender, role).and_then(|device| device.GetId()) }.ok().map(text)
+        self.default_of(eRender, role)
+    }
+
+    fn default_of(&self, flow: EDataFlow, role: ERole) -> Option<String> {
+        unsafe { self.devices.GetDefaultAudioEndpoint(flow, role).and_then(|device| device.GetId()) }.ok().map(text)
     }
 
     /// Goes over all outputs and programs, and starts or stops listening to what came or went.
@@ -276,7 +378,7 @@ impl Sound {
             }
         }
         self.places.retain(|id, _| found.iter().any(|(there, _)| there == id));
-        let now = self.begun.elapsed().as_secs();
+        let now = self.now();
         let mut seen = Vec::new();
         for (id, all) in &found {
             let Some(all) = all else { continue };
@@ -293,17 +395,18 @@ impl Sound {
         self.state(&there, now)
     }
 
+    /// Those that Windows has in one of its lists, without listening to them.
+    fn list(&self, flow: EDataFlow, state: DEVICE_STATE) -> Vec<Output> {
+        let Ok(all) = (unsafe { self.devices.EnumAudioEndpoints(flow, state) }) else { return Vec::new() };
+        let count = unsafe { all.GetCount() }.unwrap_or(0);
+        (0..count).filter_map(|i| unsafe { all.Item(i) }.ok()).filter_map(|device| described_output(&device).ok()).collect()
+    }
+
     /// Listens to an output if that isn't done yet. With what plays there, if Windows will say.
     fn place(&mut self, device: &IMMDevice) -> Result<(String, Option<IAudioSessionEnumerator>)> {
         unsafe {
-            let id = text(device.GetId()?);
-            let full = property(device, &PKEY_Device_FriendlyName);
-            let output = Output {
-                id: id.clone(),
-                name: mix::short_name(&full),
-                kind: Kind::guess(property(device, &PKEY_AudioEndpoint_FormFactor).parse().unwrap_or(1), &full),
-                made_up: mix::is_made_up(&full),
-            };
+            let output = described_output(device)?;
+            let id = output.id.clone();
             if let Some(place) = self.places.get_mut(&id) {
                 if let (Ok(all), Ok(_)) = (place.manager.GetSessionEnumerator(), place.whole.GetMute()) {
                     place.output = output;
@@ -332,6 +435,10 @@ impl Sound {
                 return Ok(None);
             }
             let name = text(control.GetSessionInstanceIdentifier()?);
+            // Its own small sounds don't make it a program that plays.
+            if path_in(&name).map(on_a_drive).is_some_and(|path| is_this(&path)) {
+                return Ok(None);
+            }
             // A program that stopped and began again between two looks has a new one by the same name, and the old one does nothing.
             let dead = |old: &Session| old.control.GetState().map_or(true, |state| state == AudioSessionStateExpired);
             let heard = if self.sessions.get(&name).is_some_and(dead) { self.sessions.remove(&name).and_then(|old| old.stream.heard) } else { None };
@@ -359,7 +466,21 @@ impl Sound {
     }
 
     fn state(&mut self, there: &[String], now: u64) -> State {
-        let outputs: Vec<Output> = there.iter().filter_map(|id| self.places.get(id)).map(|place| place.output.clone()).collect();
+        let mut outputs: Vec<Output> = there.iter().filter_map(|id| self.places.get(id)).map(|place| place.output.clone()).collect();
+        // A screen that's switched off is worth showing, as people forget that it has speakers. Of the rest there are too many.
+        outputs.extend(self.list(eRender, DEVICE_STATE_DISABLED).into_iter().filter(|o| o.kind == Kind::Screen).map(|o| Output { off: true, ..o }));
+        let mut mics: Vec<Output> = self.list(eCapture, DEVICE_STATE_ACTIVE).into_iter().map(|o| Output { kind: Kind::Mic, ..o }).collect();
+        let all: Vec<String> = outputs.iter().chain(&mics).map(|o| o.id.clone()).collect();
+        if all != self.before {
+            self.before = all;
+            if outputs.iter().any(|o| o.sonar().is_some()) {
+                (self.ask_sonar)(self.ear.clone());
+            }
+        }
+        for one in outputs.iter_mut().chain(&mut mics) {
+            one.behind = one.sonar().and_then(|role| self.routes.get(role)).cloned();
+        }
+        let mic = self.default_of(eCapture, eMultimedia);
         let current = self.default(eMultimedia);
         let streams: Vec<Stream> = self.sessions.values().map(|session| session.stream.clone()).collect();
         for stream in &streams {
@@ -367,15 +488,30 @@ impl Sound {
                 self.names.insert(stream.path.clone(), program_name(&stream.path));
             }
         }
-        let apps = mix::apps(&streams, &outputs, current.as_deref(), now, |path| self.names.get(path).cloned().unwrap_or_default());
-        State { apps, whole: self.whole(current.as_deref()), outputs, current, refused: self.refused }
+        let apps = mix::apps(&streams, &outputs, current.as_deref(), (now, self.rules.stays), |path| self.names.get(path).cloned().unwrap_or_default());
+        self.listen_to_mic(mic.as_deref());
+        State { apps, whole: self.whole(current.as_deref()), talk: self.talk(), outputs, current, mics, mic, refused: self.refused, every: false }
     }
 
     fn whole(&self, current: Option<&str>) -> Whole {
-        current
-            .and_then(|id| self.places.get(id))
-            .and_then(|place| unsafe { Some(Whole { volume: mix::percent(place.whole.GetMasterVolumeLevelScalar().ok()?), muted: place.whole.GetMute().ok()?.as_bool() }) })
-            .unwrap_or_default()
+        current.and_then(|id| self.places.get(id)).and_then(|place| level(&place.whole)).unwrap_or_default()
+    }
+
+    fn talk(&self) -> Whole {
+        self.talk.as_ref().and_then(|talk| level(&talk.whole)).unwrap_or_default()
+    }
+
+    /// Follows the microphone to another one, or to the same one when it was unplugged in between.
+    fn listen_to_mic(&mut self, id: Option<&str>) {
+        if self.talk.as_ref().is_some_and(|talk| Some(talk.id.as_str()) == id && level(&talk.whole).is_some()) {
+            return;
+        }
+        self.talk = id.and_then(|id| unsafe {
+            let whole: IAudioEndpointVolume = self.devices.GetDevice(PCWSTR(wide(id).as_ptr())).ok()?.Activate(CLSCTX_ALL, None).ok()?;
+            let ear: IAudioEndpointVolumeCallback = Ear(self.ear.clone()).into();
+            whole.RegisterControlChangeNotify(&ear).ok()?;
+            Some(Talk { id: id.to_owned(), whole, ear })
+        });
     }
 
     /// Everything goes there: programs, Windows itself and calls. Unless calls went elsewhere the last time it was chosen.
@@ -402,20 +538,41 @@ impl Sound {
             }
             return false;
         }
-        set(&calls, eCommunications);
+        if self.rules.calls_along {
+            set(&calls, eCommunications);
+        }
         // It's undocumented, so its word isn't enough.
         let done = self.default(eMultimedia).as_deref() == Some(id) && self.default(eConsole).as_deref() == Some(id);
-        if done {
+        // Left alone, calls say nothing about where they'd like to be.
+        if done && self.rules.calls_along {
             self.calls = memory;
         }
         done
     }
 
-    /// A program's sessions on the output where it plays.
+    /// Everything listens there, calls too: nobody has one microphone for calls and another for the rest.
+    fn choose_mic(&self, id: &str) -> bool {
+        let Ok(policy) = (self.policy)() else { return false };
+        let roles = [eConsole, eMultimedia, eCommunications];
+        let before = roles.map(|role| self.default_of(eCapture, role));
+        let set = |to: &str, role| unsafe { policy.set_default_endpoint(PCWSTR(wide(to).as_ptr()), role) }.is_ok();
+        let done = roles.iter().all(|role| set(id, *role) && self.default_of(eCapture, *role).as_deref() == Some(id));
+        if !done {
+            for (was, role) in before.into_iter().zip(roles) {
+                if let Some(was) = was.filter(|was| self.default_of(eCapture, role).as_ref() != Some(was)) {
+                    set(&was, role);
+                }
+            }
+        }
+        done
+    }
+
+    /// A program's sessions wherever it plays now, or on the output where it would. Discord has a call on one output and its other
+    /// sounds on another, and has one row for both.
     fn sessions_of(&self, key: &str) -> Vec<&Session> {
         let streams: Vec<Stream> = self.sessions.values().map(|session| session.stream.clone()).collect();
         let place = mix::where_it_plays(&streams, key, self.default(eMultimedia).as_deref());
-        self.sessions.values().filter(|s| mix::key(&s.stream.path) == key && Some(&s.stream.output) == place.as_ref()).collect()
+        self.sessions.values().filter(|s| mix::key(&s.stream.path) == key && (s.stream.playing || Some(&s.stream.output) == place.as_ref())).collect()
     }
 
     /// Does it. False if Windows has to be asked how things are now: after anything but a volume, and after a volume that failed.
@@ -430,11 +587,20 @@ impl Sound {
                     return failed == 0 && !sessions.is_empty();
                 }
                 Ask::WholeVolume(to) => return whole().is_some_and(|w| w.SetMasterVolumeLevelScalar(f32::from(*to) / 100.0, &OURS).is_ok()),
-                Ask::Mute(key, on) => self.sessions_of(key).iter().for_each(|s| drop(s.volume.SetMute(*on, &OURS))),
+                // On every output, also where it's quiet now: muted, it shouldn't be heard from there later.
+                Ask::Mute(key, on) => self.sessions.values().filter(|s| mix::key(&s.stream.path) == *key).for_each(|s| drop(s.volume.SetMute(*on, &OURS))),
                 Ask::WholeMute(on) => drop(whole().map(|w| w.SetMute(*on, &OURS))),
+                Ask::TalkVolume(to) => return self.talk.as_ref().is_some_and(|t| t.whole.SetMasterVolumeLevelScalar(f32::from(*to) / 100.0, &OURS).is_ok()),
+                Ask::TalkMute(on) => drop(self.talk.as_ref().map(|t| t.whole.SetMute(*on, &OURS))),
+                Ask::Rules(rules) => self.rules = *rules,
                 Ask::Output(id) => self.refused = !self.choose(id),
                 // Said until the popup closes, so that it's also there after a click with the wheel, when nothing was open to say it.
                 Ask::Watch(false) => return !std::mem::take(&mut self.refused),
+                Ask::Input(id) => self.refused = !self.choose_mic(id),
+                Ask::Sonar(routes) if self.routes == *routes => return true,
+                Ask::Sonar(routes) => self.routes = routes.clone(),
+                // Sonar may have been set to something else since.
+                Ask::Watch(true) if self.places.values().any(|place| place.output.sonar().is_some()) => (self.ask_sonar)(self.ear.clone()),
                 Ask::Watch(true) | Ask::Look => {}
             }
         }
@@ -454,6 +620,9 @@ impl Sound {
         let whole = self.whole(state.current.as_deref());
         moved |= whole != state.whole;
         state.whole = whole;
+        let talk = self.talk();
+        moved |= talk != state.talk;
+        state.talk = talk;
         moved
     }
 }
@@ -467,11 +636,14 @@ fn pause(tries: u32) -> Option<Duration> {
 fn expect(state: &mut State, ask: &Ask) {
     match ask {
         Ask::Output(id) => state.current = Some(id.clone()),
+        Ask::Input(id) => state.mic = Some(id.clone()),
         Ask::Volume(key, to) => state.apps.iter_mut().filter(|app| app.key == *key).for_each(|app| app.volume = *to),
         Ask::Mute(key, on) => state.apps.iter_mut().filter(|app| app.key == *key).for_each(|app| app.muted = *on),
         Ask::WholeVolume(to) => state.whole.volume = *to,
         Ask::WholeMute(on) => state.whole.muted = *on,
-        Ask::Watch(_) | Ask::Look => {}
+        Ask::TalkVolume(to) => state.talk.volume = *to,
+        Ask::TalkMute(on) => state.talk.muted = *on,
+        Ask::Watch(_) | Ask::Look | Ask::Sonar(_) | Ask::Rules(_) => {}
     }
 }
 
@@ -538,7 +710,7 @@ impl<F: Fn(&BTreeMap<String, String>)> Desk<F> {
             // Only the last of a row of volumes for the same thing counts.
             let again = asks.get(at + 1).is_some_and(|next| match (ask, next) {
                 (Ask::Volume(a, _), Ask::Volume(b, _)) => a == b,
-                (Ask::WholeVolume(_), Ask::WholeVolume(_)) => true,
+                (Ask::WholeVolume(_), Ask::WholeVolume(_)) | (Ask::TalkVolume(_), Ask::TalkVolume(_)) => true,
                 _ => false,
             });
             look |= !again && !self.sound.act(ask);
@@ -568,7 +740,7 @@ impl<F: Fn(&BTreeMap<String, String>)> Desk<F> {
         self.tries = if self.sound.trouble { self.tries + 1 } else { 0 };
         let again = if self.sound.trouble { pause(self.tries - 1) } else { None };
         let streams: Vec<Stream> = self.sound.sessions.values().map(|session| session.stream.clone()).collect();
-        let goes = mix::until_one_goes(&streams, self.sound.begun.elapsed().as_secs()).map(Duration::from_secs);
+        let goes = mix::until_one_goes(&streams, self.sound.now(), self.sound.rules.stays).map(Duration::from_secs);
         self.wake = again.into_iter().chain(goes).min().map(|long| Instant::now() + long);
         // The popup already shows what it asked for since, so that stays.
         let mut show = fresh.clone();
@@ -591,7 +763,7 @@ impl<F: Fn(&BTreeMap<String, String>)> Desk<F> {
 
     /// Only how loud things are. Windows is asked before anything is locked, so that the popup never waits for it.
     fn listen(&mut self) {
-        let before = self.told.whole;
+        let before = (self.told.whole, self.told.talk);
         if !self.sound.peaks(&mut self.told) {
             return;
         }
@@ -602,8 +774,8 @@ impl<F: Fn(&BTreeMap<String, String>)> Desk<F> {
                     app.peak = now.peak;
                 }
             }
-            if self.told.whole != before {
-                shown.whole = self.told.whole;
+            if (self.told.whole, self.told.talk) != before {
+                (shown.whole, shown.talk) = (self.told.whole, self.told.talk);
             }
         }
         (self.changed)(&self.sound.calls);
@@ -615,7 +787,7 @@ pub fn start(state: Arc<Mutex<State>>, calls: BTreeMap<String, String>, changed:
     let (ask, asked) = mpsc::channel();
     let (ear, ready) = (ask.clone(), mpsc::channel());
     std::thread::spawn(move || {
-        let (mut watched, mut tries) = (false, 0);
+        let (mut watched, mut tries, mut rules) = (false, 0, Rules::default());
         // Started along with Windows, its sound may not be there yet.
         let sound = loop {
             if let Ok(sound) = Sound::new(ear.clone(), calls.clone()) {
@@ -628,12 +800,15 @@ pub fn start(state: Arc<Mutex<State>>, calls: BTreeMap<String, String>, changed:
             }
             let first = pause(tries).map_or_else(|| asked.recv().ok(), |long| asked.recv_timeout(long).ok());
             for ask in first.into_iter().chain(asked.try_iter()) {
-                if let Ask::Watch(on) = ask {
-                    watched = on;
+                match ask {
+                    Ask::Watch(on) => watched = on,
+                    Ask::Rules(new) => rules = new,
+                    _ => {}
                 }
             }
             tries += 1;
         };
+        let sound = Sound { rules, ..sound };
         let mut desk = Desk::new(sound, asked, state, watched, changed);
         let _ = ready.0.send(());
         while desk.turn() {}

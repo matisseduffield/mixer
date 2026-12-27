@@ -1,6 +1,10 @@
 //! What only Windows can do: the icon on the bar, placing the popup over it, starting along with Windows, a quiet message.
 
-use crate::look::ROOM;
+use crate::{
+    look::ROOM,
+    taskbar::{self, Screen},
+    watch::{Sight, Verdict, Watch},
+};
 use std::{
     path::{Path, PathBuf},
     ptr,
@@ -14,7 +18,7 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{Dwm::*, Gdi::*},
     System::{LibraryLoader::*, Registry::*, SystemInformation::GetTickCount64, Threading::*},
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
 static NAME: OnceLock<&'static str> = OnceLock::new();
@@ -56,8 +60,15 @@ pub enum Event {
     Shown,
     /// A click on the icon has put it away.
     Closed,
-    /// The icon was clicked with the wheel. Nothing opens.
-    Middle,
+    /// It never had the focus, and someone clicked beside it or another program came to the front.
+    Beside,
+    /// The icon was clicked with the wheel, and nothing opens, or twice in a row, and then the popup is open. Not every bar passes
+    /// the wheel on.
+    Swap,
+    /// These keys were pressed, from the second of `set_shortcuts` on. The first opens the popup.
+    Keys(usize),
+    /// Another program has these already.
+    Refused(usize),
 }
 
 // Messages to the icon's window.
@@ -66,17 +77,40 @@ const OPEN: u32 = WM_APP + 2;
 const LATER: u32 = WM_APP + 3;
 const LEAVE: u32 = WM_APP + 4;
 const ICON: u32 = WM_APP + 5;
+const CHECK: u32 = WM_APP + 6;
+const SHORTCUTS: u32 = WM_APP + 7;
 // Its timers.
 const RETRY: usize = 1;
 const UNCLOAK: usize = 2;
-/// Space between the popup and the bar, before scaling.
-const GAP: f32 = 8.0;
+const WATCH: usize = 6;
+/// How often it's looked at whether the popup should go, in milliseconds, while it's open and doesn't have the focus.
+const LOOK: isize = 30;
+/// Clicks beside it don't count this long, as the second of a double one on the icon is one too.
+const PATIENCE: u64 = 500;
+/// The first of a few, one for each of `CHECKS`.
+const EARLY: usize = 10;
+/// How long after the start, and after a bar says it's new, the icon is put there again, in milliseconds.
+const CHECKS: [u32; 4] = [5_000, 15_000, 45_000, 120_000];
 
 /// Where the popup belongs: x of its icon, and the y its nearest edge keeps.
 static ANCHOR: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 static HIDDEN_AT: AtomicU64 = AtomicU64::new(0);
+/// The settings are open: an ordinary window rather than the popup.
+static SPREAD: AtomicBool = AtomicBool::new(false);
+/// The settings have been put in the middle, and may be dragged from there.
+static CENTRED: AtomicBool = AtomicBool::new(false);
+/// The keys that do something from anywhere: those held down, and the last one.
+static KEYS: Mutex<[Option<(u32, u32)>; 3]> = Mutex::new([None; 3]);
+/// The bar said that this is the second click of a double one. It comes just before the button is let go.
+static DOUBLE: AtomicBool = AtomicBool::new(false);
+/// When the icon was last clicked, for a bar that doesn't say so.
+static CLICKED_AT: AtomicU64 = AtomicU64::new(0);
 /// Whether the menu was what opened last.
 static MENU: AtomicBool = AtomicBool::new(false);
+/// Open, and not known to have had the focus yet.
+static WATCHED: Mutex<Option<Watch>> = Mutex::new(None);
+/// Started along with Windows.
+static QUIET: AtomicBool = AtomicBool::new(false);
 static TRAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static HAS_ICON: AtomicBool = AtomicBool::new(false);
 /// What the icon should be, and the words when pointing at it.
@@ -121,29 +155,42 @@ pub fn open_page(address: &str) {
     unsafe { ShellExecuteW(ptr::null_mut(), wide("open").as_ptr(), wide(address).as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL) };
 }
 
-// ------------------------------------------------------------ the window
-
-/// A monitor: the part that the bar leaves free, all of it, and the gap and the shadow's room in its own dots.
-struct Screen {
-    work: RECT,
-    whole: RECT,
-    gap: i32,
-    room: i32,
+/// Which keys do something from anywhere, the first being those that open the popup. `Event::Refused` comes for what another program
+/// has.
+pub fn set_shortcuts(keys: [Option<(u32, u32)>; 3]) {
+    *KEYS.lock().unwrap() = keys;
+    if !tray_window().is_null() {
+        unsafe { PostMessageW(tray_window(), SHORTCUTS, 0, 0) };
+    }
 }
 
-impl Screen {
-    fn at(x: i32, y: i32) -> Self {
+/// Only the thread that owns the icon's window may ask for keys.
+fn hear_keys(shell: &Shell, hwnd: HWND) {
+    let all = *KEYS.lock().unwrap();
+    for (at, keys) in all.into_iter().enumerate() {
+        let id = at as i32 + 1;
         unsafe {
-            let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
-            let mut info: MONITORINFO = std::mem::zeroed();
-            info.cbSize = size_of::<MONITORINFO>() as u32;
-            GetMonitorInfoW(monitor, &mut info);
-            let (mut dpi, mut same) = (96, 96);
-            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
-            let scaled = |size: f32| (size * dpi as f32 / 96.0).round() as i32;
-            Self { work: info.rcWork, whole: info.rcMonitor, gap: scaled(GAP), room: scaled(ROOM) }
+            UnregisterHotKey(hwnd, id);
+            if let Some((held, key)) = keys
+                && RegisterHotKey(hwnd, id, held | MOD_NOREPEAT, key) == 0
+            {
+                (shell.tell)(Event::Refused(at));
+            }
         }
     }
+}
+
+pub fn show_folder(folder: &Path) {
+    let folder = wide(&folder.to_string_lossy());
+    unsafe { ShellExecuteW(ptr::null_mut(), wide("explore").as_ptr(), folder.as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL) };
+}
+
+// ------------------------------------------------------------ the window
+
+/// The monitor the popup is on, or goes to. If nothing is known, the main one: that's where the bar is.
+fn here() -> Screen {
+    let (x, y) = anchor().unwrap_or((0, 0));
+    Screen::at(x, y, ROOM)
 }
 
 /// The window library leaves the top row of dots to Windows, which draws a white line there. This way all of it is ours. Nor may
@@ -220,7 +267,7 @@ impl Window {
         unsafe { DwmSetWindowAttribute(self.hwnd(), DWMWA_CLOAK as u32, (&raw const on).cast(), 4) };
     }
 
-    /// Kept out of the taskbar and Alt+Tab, and without the frame and close button that Windows would draw behind it, which
+    /// Without the frame and close button that Windows would draw behind it, which
     /// show through where the popup is clear.
     fn stay_out(self) {
         unsafe {
@@ -231,7 +278,9 @@ impl Window {
                 SetWindowPos(self.hwnd(), ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
             }
             let now = GetWindowLongPtrW(self.hwnd(), GWL_EXSTYLE);
-            let wanted = (now | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
+            // Ordinary windows are in the taskbar and Alt+Tab. Tool windows, like the popup, stay out of both.
+            let (add, drop) = if SPREAD.load(Relaxed) { (WS_EX_APPWINDOW, WS_EX_TOOLWINDOW) } else { (WS_EX_TOOLWINDOW, WS_EX_APPWINDOW) };
+            let wanted = (now | add as isize) & !(drop as isize);
             if wanted != now {
                 SetWindowLongPtrW(self.hwnd(), GWL_EXSTYLE, wanted);
             }
@@ -250,7 +299,72 @@ impl Window {
         }
     }
 
+    /// Asked for the way the taskbar does it, so that winit hears of it too.
+    fn unminimise(self) {
+        unsafe {
+            if IsIconic(self.hwnd()) != 0 {
+                SendMessageW(self.hwnd(), WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+            }
+        }
+    }
+
+    /// Turns the popup into an ordinary window in the middle of the screen, for the settings. Windows rounds it off and gives it a
+    /// shadow.
+    pub fn spread(self) {
+        unsafe {
+            SPREAD.store(true, Relaxed);
+            CENTRED.store(false, Relaxed);
+            self.cloak(true);
+            // The taskbar only looks at what kind of window it is when it appears.
+            ShowWindow(self.hwnd(), SW_HIDE);
+            self.round(true);
+            self.stay_out();
+            SetWindowPos(self.hwnd(), HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            ShowWindow(self.hwnd(), SW_SHOW);
+            self.front();
+            if !later(UNCLOAK, 120) {
+                self.cloak(false);
+            }
+        }
+    }
+
+    /// Puts the settings away. What opens next is the popup.
+    pub fn gather(self) {
+        unsafe { ShowWindow(self.hwnd(), SW_HIDE) };
+        SPREAD.store(false, Relaxed);
+        self.round(false);
+    }
+
+    fn round(self, on: bool) {
+        let corner = if on { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+        unsafe { DwmSetWindowAttribute(self.hwnd(), DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&raw const corner).cast(), 4) };
+    }
+
+    /// Gives the settings their size, at first in the middle of the screen the popup is on. After that they stay where they were
+    /// dragged, also when that is a screen with another scale.
+    pub fn centre(self, size: (i32, i32)) {
+        unsafe {
+            self.stay_out();
+            let mut now: RECT = std::mem::zeroed();
+            GetWindowRect(self.hwnd(), &mut now);
+            let moved = CENTRED.swap(true, Relaxed);
+            if moved && (now.right - now.left, now.bottom - now.top) == size {
+                return;
+            }
+            let work = if moved { Screen::at(now.left, now.top, ROOM) } else { here() }.work;
+            let (w, h) = (size.0.min(work.right - work.left), size.1.min(work.bottom - work.top));
+            let (x, y) = ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2);
+            SetWindowPos(self.hwnd(), ptr::null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER | if moved { SWP_NOMOVE } else { 0 });
+        }
+    }
+
     fn show(self) {
+        if SPREAD.load(Relaxed) {
+            self.unminimise();
+            unsafe { ShowWindow(self.hwnd(), SW_SHOW) };
+            self.front();
+            return;
+        }
         self.cloak(true);
         self.stay_out();
         unsafe { ShowWindow(self.hwnd(), SW_SHOW) };
@@ -269,19 +383,8 @@ impl Window {
             let mut now: RECT = std::mem::zeroed();
             GetWindowRect(self.hwnd(), &mut now);
             let (w, h) = size.unwrap_or((now.right - now.left, now.bottom - now.top));
-            let (x, edge) = anchor().unwrap_or_else(|| {
-                let Screen { work, gap, room, .. } = Screen::at(0, 0);
-                ((work.left + work.right - w) / 2 + room, work.bottom - gap)
-            });
-            let Screen { work, whole, gap, room } = Screen::at(x, edge);
-            // What's seen is smaller than the window by the shadow's room.
-            let (seen_w, seen_h) = (w - 2 * room, h - 2 * room);
-            let x = x.min(work.right - seen_w - gap).max(work.left + gap);
-            // In the top half it hangs down from a bar along the top, otherwise it stands on the bar.
-            let y = if edge < (whole.top + whole.bottom) / 2 { edge } else { edge - seen_h };
-            // The screen may have changed since: whatever happens, all of it has to be in view.
-            let y = y.min(work.bottom - seen_h).max(work.top);
-            let (x, y) = (x - room, y - room);
+            let screen = here();
+            let (x, y) = screen.put(&screen.aim(None, anchor()), (w, h));
             if size.is_none() || (now.left, now.top, now.right - now.left, now.bottom - now.top) != (x, y, w, h) {
                 SetWindowPos(self.hwnd(), HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
             }
@@ -297,15 +400,58 @@ pub fn set_anchor(at: Option<(i32, i32)>) {
     *ANCHOR.lock().unwrap() = at;
 }
 
+/// Whether the popup hangs down from a bar along the top, instead of standing on one.
+pub fn hangs() -> bool {
+    here().aim(None, anchor()).hangs
+}
+
 /// How high the popup can be without covering the bar or leaving the screen, in the screen's own dots and without its shadow.
 pub fn free_height() -> i32 {
-    let (x, edge) = anchor().unwrap_or((0, 0));
-    let Screen { work, whole, gap, .. } = Screen::at(x, edge);
-    let most = work.bottom - work.top - 2 * gap;
-    match anchor() {
-        None => most,
-        Some(_) if edge < (whole.top + whole.bottom) / 2 => (work.bottom - gap - edge).min(most),
-        Some(_) => (edge - work.top - gap).min(most),
+    let screen = here();
+    screen.free(&screen.aim(None, anchor()))
+}
+
+// ------------------------------------------------------------ closing without the focus
+
+fn sight(window: Window) -> Sight {
+    unsafe {
+        let keys = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2].map(|key| GetAsyncKeyState(i32::from(key)));
+        let (mut at, mut rect) = (POINT { x: 0, y: 0 }, std::mem::zeroed::<RECT>());
+        let known = GetCursorPos(&mut at) != 0 && GetWindowRect(window.hwnd(), &mut rect) != 0;
+        let front = GetForegroundWindow();
+        Sight {
+            now: GetTickCount64(),
+            open: window.visible() && !SPREAD.load(Relaxed),
+            front: front as isize,
+            ours: front == window.hwnd(),
+            down: keys.iter().any(|key| *key < 0),
+            tapped: keys.iter().any(|key| key & 1 != 0),
+            beside: known && PtInRect(&rect, at) == 0,
+        }
+    }
+}
+
+/// The popup is about to open. `Event::Beside` comes if it should go before it has had the focus.
+pub fn watch() {
+    *WATCHED.lock().unwrap() = Some(Watch::new(unsafe { GetTickCount64() }, PATIENCE));
+    later(WATCH, LOOK);
+}
+
+/// The popup has the focus, so from now on it knows by itself when to go.
+pub fn has_focus() {
+    *WATCHED.lock().unwrap() = None;
+}
+
+fn look(hwnd: HWND, shell: &Shell) {
+    let sight = sight(shell.window);
+    let verdict = WATCHED.lock().unwrap().as_mut().map_or(Verdict::Over, |watch| watch.look(sight));
+    if verdict == Verdict::Stay {
+        return;
+    }
+    unsafe { KillTimer(hwnd, WATCH) };
+    *WATCHED.lock().unwrap() = None;
+    if verdict == Verdict::Go {
+        (shell.tell)(Event::Beside);
     }
 }
 
@@ -314,29 +460,48 @@ pub fn free_height() -> i32 {
 /// The icon was clicked: open above it (or below, for a bar along the top).
 fn clicked(shell: &Shell, menu: bool) {
     let window = shell.window;
+    if SPREAD.load(Relaxed) {
+        window.show();
+        return;
+    }
     unsafe {
         // The click already took the focus, which closed the popup: that was the whole point of it.
-        let just_closed = GetTickCount64().saturating_sub(HIDDEN_AT.load(Relaxed)) < 300;
+        let now = GetTickCount64();
+        let just_closed = now.saturating_sub(HIDDEN_AT.load(Relaxed)) < 300;
+        // The second of two quick ones. The popup stays, so that it shows what it did.
+        let quick = now.saturating_sub(CLICKED_AT.swap(if menu { 0 } else { now }, Relaxed)) < u64::from(GetDoubleClickTime());
+        // On a busy PC the first click can take so long that the time says nothing.
+        let double = DOUBLE.swap(false, Relaxed);
+        if !menu && (double || quick && !MENU.load(Relaxed) && (window.visible() || just_closed)) {
+            CLICKED_AT.store(0, Relaxed);
+            if !window.visible() || MENU.load(Relaxed) {
+                open(shell, false);
+            }
+            (shell.tell)(Event::Swap);
+            return;
+        }
         if (window.visible() || just_closed) && MENU.load(Relaxed) == menu {
+            CLICKED_AT.store(0, Relaxed);
             window.hide();
             // It may never have had the focus, and then nothing else would say so.
             (shell.tell)(Event::Closed);
             return;
         }
         let mut at = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut at);
-        let Screen { work, whole, gap, .. } = Screen::at(at.x, at.y);
-        let half_bar = gap * 3;
-        let down = at.y < (whole.top + whole.bottom) / 2;
-        let edge = if down { work.top.max(at.y + half_bar) } else { work.bottom.min(at.y - half_bar) };
-        // Not past the side: that would be the next screen.
-        set_anchor(Some(((at.x - half_bar).max(whole.left), edge)));
+        if GetCursorPos(&mut at) != 0 {
+            set_anchor(Some(Screen::at(at.x, at.y, ROOM).icon_at(at.x, at.y)));
+        }
     }
     open(shell, menu);
 }
 
 fn open(shell: &Shell, menu: bool) {
+    if SPREAD.load(Relaxed) {
+        shell.window.show();
+        return;
+    }
     MENU.store(menu, Relaxed);
+    watch();
     (shell.tell)(Event::Opened { menu });
     shell.window.show();
 }
@@ -349,6 +514,7 @@ fn other() -> Option<HWND> {
 
 /// False if the app is already running, in which case its popup has been opened, unless this was a quiet start.
 pub fn first_instance(quietly: bool) -> bool {
+    QUIET.store(quietly, Relaxed);
     unsafe {
         // The other copy may only just have been started and have no window yet, or be stopping and have none any more.
         for _ in 0..50 {
@@ -446,7 +612,10 @@ fn entry(hwnd: HWND) -> NOTIFYICONDATAW {
 }
 
 fn tray_icon(hwnd: HWND, message: NOTIFY_ICON_MESSAGE) -> bool {
-    let Some((picture, words)) = WANTED.lock().unwrap().clone() else { return false };
+    let Some((mut picture, words)) = WANTED.lock().unwrap().clone() else { return false };
+    if taskbar::draw_light() {
+        taskbar::ink(&mut picture.dots);
+    }
     let mut entry = entry(hwnd);
     entry.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     entry.uCallbackMessage = TRAY;
@@ -493,6 +662,53 @@ fn settle(hwnd: HWND) {
     message(hwnd);
 }
 
+/// Puts the icon there again, even if it was there already. A bar that replaces Windows' own may start later than this does,
+/// or say it's new before it listens. The icon then went to the other bar, which said yes, and nobody sees it.
+pub fn check_icon() {
+    if !tray_window().is_null() {
+        unsafe { PostMessageW(tray_window(), CHECK, 0, 0) };
+    }
+}
+
+fn check(hwnd: HWND) {
+    HAS_ICON.store(false, Relaxed);
+    settle(hwnd);
+}
+
+/// A few checks while everything is still starting, then none.
+fn check_early(hwnd: HWND) {
+    for (at, after) in CHECKS.into_iter().enumerate() {
+        unsafe { SetTimer(hwnd, EARLY + at, after, None) };
+    }
+}
+
+/// Says once where Windows has put the icon, and how to get it out from there. After a quiet start only at the last check: a bar
+/// that replaces Windows' own may take that long to come.
+fn tip(hwnd: HWND, check: usize) {
+    if !HAS_ICON.load(Relaxed) || QUIET.load(Relaxed) && check + 1 < CHECKS.len() {
+        return;
+    }
+    let Some((title, text)) = taskbar::tip(name(), &data_folder()) else { return };
+    let mut entry = entry(hwnd);
+    entry.uFlags = NIF_INFO;
+    entry.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+    unsafe {
+        // The app's own icon, which can be seen on any colour.
+        let size = GetSystemMetrics(SM_CXICON);
+        entry.hBalloonIcon = LoadImageW(GetModuleHandleW(ptr::null()), 1 as *const u16, IMAGE_ICON, size, size, LR_SHARED);
+        fill(&mut entry.szInfoTitle, &title);
+        fill(&mut entry.szInfo, &text);
+        Shell_NotifyIconW(NIM_MODIFY, &entry);
+    }
+}
+
+/// The bar has gone from dark to light or back, so the icon is drawn again.
+fn turn(hwnd: HWND) {
+    if HAS_ICON.load(Relaxed) && taskbar::has_turned() {
+        settle(hwnd);
+    }
+}
+
 /// Windows has a switch for animations, under Accessibility.
 pub fn wants_calm() -> bool {
     let mut on = 1i32;
@@ -504,28 +720,46 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
     let Some(shell) = SHELL.get() else { return unsafe { DefWindowProcW(hwnd, message, w, l) } };
     match message {
         TRAY => match l as u32 {
+            WM_LBUTTONDBLCLK => DOUBLE.store(true, Relaxed),
+            WM_LBUTTONDOWN => DOUBLE.store(false, Relaxed),
             WM_LBUTTONUP => clicked(shell, false),
             WM_RBUTTONUP => clicked(shell, true),
-            WM_MBUTTONUP => (shell.tell)(Event::Middle),
+            WM_MBUTTONUP => (shell.tell)(Event::Swap),
             _ => {}
         },
         OPEN => open(shell, w == 1),
         LATER => unsafe {
             SetTimer(hwnd, w, l as u32, None);
         },
+        WM_TIMER if w == WATCH => look(hwnd, shell),
         WM_TIMER if w == UNCLOAK => {
             unsafe { KillTimer(hwnd, UNCLOAK) };
             shell.window.cloak(false);
             (shell.tell)(Event::Shown);
         }
+        WM_TIMER if (EARLY..EARLY + CHECKS.len()).contains(&w) => {
+            unsafe { KillTimer(hwnd, w) };
+            check(hwnd);
+            tip(hwnd, w - EARLY);
+        }
+        CHECK => check(hwnd),
+        SHORTCUTS => hear_keys(shell, hwnd),
+        WM_HOTKEY if w > 1 => (shell.tell)(Event::Keys(w - 1)),
+        WM_HOTKEY if !SPREAD.load(Relaxed) && shell.window.visible() && !MENU.load(Relaxed) => {
+            shell.window.hide();
+            (shell.tell)(Event::Closed);
+        }
+        WM_HOTKEY => open(shell, false),
         WM_TIMER | ICON => settle(hwnd),
         LEAVE => leave(),
+        // Colours may have changed, and those of the bar with them.
+        WM_SETTINGCHANGE => turn(hwnd),
         // Only the app itself decides when the icon goes.
         WM_CLOSE => {}
         // The bar was restarted or replaced, and has forgotten every icon.
         _ if message == shell.taskbar_created => {
-            HAS_ICON.store(false, Relaxed);
-            settle(hwnd);
+            check(hwnd);
+            check_early(hwnd);
         }
         _ => return unsafe { DefWindowProcW(hwnd, message, w, l) },
     }
@@ -553,6 +787,10 @@ pub fn start_shell(window: Window, tell: impl Fn(Event) + Send + Sync + 'static)
         }
         TRAY_WINDOW.store(hwnd as isize, Relaxed);
         settle(hwnd);
+        check_early(hwnd);
+        if let Some(shell) = SHELL.get() {
+            hear_keys(shell, hwnd);
+        }
         let _ = send.send(());
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {

@@ -12,21 +12,24 @@ pub struct Screen {
     asked: mpsc::Receiver<Ask>,
     time: f64,
     texts: Vec<(String, Rect)>,
+    /// How big the window was in the last frame. It only gets its next size after that.
+    was: Vec2,
     /// Everything drawn, as one box.
     ink: Rect,
     delay: Duration,
     pub paper: Paper,
     focused: bool,
     /// What a screen reader is told.
-    told: Option<egui::accesskit::TreeUpdate>,
+    pub told: Option<egui::accesskit::TreeUpdate>,
 }
 
 impl Screen {
     fn with(apps: &[(&str, u8)]) -> Self {
-        let output = |id: &str, name: &str, kind| Output { id: id.into(), name: name.into(), kind, made_up: false };
+        let output = Output::new;
         let outputs = vec![output("a", "Studio Headphones", Kind::Headset), output("b", "Desk Speakers", Kind::Speakers), output("c", "A very long name for a television in the living room", Kind::Screen)];
         let apps = apps.iter().map(|(name, volume)| Row { key: format!("{}.exe", name.to_lowercase()), name: name.to_string(), path: String::new(), volume: *volume, muted: false, playing: true, elsewhere: None, peak: 0.0 }).collect();
-        Self::of(State { outputs, current: Some("a".into()), apps, whole: Whole { volume: 70, muted: false }, refused: false })
+        let mics = vec![output("m", "Desk Microphone", Kind::Mic), output("n", "Studio Headphones", Kind::Mic)];
+        Self::of(State { outputs, current: Some("a".into()), mics, mic: Some("m".into()), apps, whole: Whole { volume: 70, muted: false }, talk: Whole { volume: 85, muted: false }, ..Default::default() })
     }
 
     fn of(state: State) -> Self {
@@ -43,7 +46,7 @@ impl Screen {
         let (reader, asked) = Reader::still(file, state);
         let (tell, events) = mpsc::channel();
         let window = Window::of(&eframe::CreationContext::_new_kittest(ctx.clone()));
-        let mut screen = Self { ctx, app: App::with(window, reader, events), tell, asked, time: 0.0, texts: Vec::new(), ink: Rect::NOTHING, delay: Duration::MAX, focused: true, told: None, paper: Paper::default() };
+        let mut screen = Self { ctx, app: App::with(window, reader, events), tell, asked, time: 0.0, texts: Vec::new(), was: Vec2::ZERO, ink: Rect::NOTHING, delay: Duration::MAX, focused: true, told: None, paper: Paper::default() };
         screen.frame(Vec::new());
         screen
     }
@@ -56,11 +59,11 @@ impl Screen {
     }
 
     pub fn size(&self) -> Vec2 {
-        self.app.whole(&self.app.state())
+        if self.app.settings.is_some() { settings::SETTINGS } else { self.app.whole(&self.app.state()) }
     }
 
     fn asks(&self) -> Vec<Ask> {
-        self.asked.try_iter().filter(|ask| !matches!(ask, Ask::Watch(_))).collect()
+        self.asked.try_iter().filter(|ask| !matches!(ask, Ask::Watch(_) | Ask::Rules(_))).collect()
     }
 
     pub fn wait(&mut self, seconds: f32) {
@@ -71,7 +74,8 @@ impl Screen {
 
     pub fn frame(&mut self, events: Vec<E>) {
         self.time += 1.0 / 60.0;
-        let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size())), time: Some(self.time), events, focused: self.focused, ..Default::default() };
+        self.was = self.size();
+        let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.was)), time: Some(self.time), events, focused: self.focused, ..Default::default() };
         input.viewports.entry(input.viewport_id).or_default().focused = Some(self.focused);
         self.app.take_events(&self.ctx.clone());
         let out = self.ctx.clone().run_ui(input, |ui| self.app.draw(ui));
@@ -139,41 +143,137 @@ pub fn at(row: usize, x: f32) -> Pos2 {
 fn shows_what_the_design_shows() {
     let mut s = Screen::with(THREE);
     s.open(false);
-    assert_eq!(s.words(), ["Headset", "Speakers", "64", "28", "80"]);
+    assert_eq!(s.words(), ["Headset", "Studio Headphones", "Desk Microphone", "Microphone", "64", "28", "80"]);
     // The numbers end on one line.
-    for (_, rect) in &s.texts[2..] {
+    for (_, rect) in &s.texts[4..] {
         assert!((rect.max.x - ROOM - 286.0).abs() < 2.0, "{rect:?}");
     }
-    assert_eq!(window_size(Page::Main, 3) - Vec2::splat(2.0 * ROOM), vec2(304.0, 192.0));
+    assert_eq!(window_size(Page::Main, 3) - Vec2::splat(2.0 * ROOM), vec2(304.0, 202.0));
+}
+
+/// The button for one of the two, and a row of its list. While that's open everything above the programs is higher by that much, but
+/// here the window grows along at once, so it's the same place.
+fn top(input: bool) -> Pos2 {
+    pos2(ROOM + if input { 230.0 } else { 80.0 }, ROOM + MARGIN + SWITCH / 2.0)
+}
+
+fn choice_at(at: usize) -> Pos2 {
+    pos2(ROOM + 100.0, ROOM + MARGIN + SWITCH + BESIDE + AROUND + OPTION * (at as f32 + 0.5))
 }
 
 #[test]
-fn the_switch_moves_the_sound_once() {
+fn an_output_is_chosen_from_the_list_under_its_button() {
     let mut s = Screen::with(THREE);
     s.open(false);
-    let right = pos2(ROOM + 220.0, ROOM + 28.0);
-    s.click(right);
+    let closed = s.size();
+    s.click(top(false));
+    s.wait(0.5);
+    assert_eq!(s.size() - closed, vec2(0.0, BESIDE + 2.0 * AROUND + 3.0 * OPTION + ROW));
+    assert!(s.words().contains(&"Desk Speakers") && s.words().contains(&"Monitor"), "{:?}", s.words());
+    s.click(choice_at(1));
     assert_eq!(s.asks(), [Ask::Output("b".into())]);
-    s.click(right);
-    assert!(s.asks().is_empty(), "it was there already");
-    // The wheel on the taskbar icon goes back and forth, without opening.
-    s.tell.send(Event::Middle).unwrap();
+    // It closes, and the button says it.
+    s.wait(0.5);
+    assert_eq!((s.size(), s.words()[0]), (closed, "Desk Speakers"));
+    // The one that's in use already only closes it.
+    s.click(top(false));
+    s.wait(0.5);
+    s.click(choice_at(1));
+    s.wait(0.5);
+    assert!(s.asks().is_empty() && s.size() == closed);
+}
+
+#[test]
+fn a_microphone_is_chosen_the_same_way_and_changes_no_output() {
+    let mut s = Screen::with(THREE);
+    s.open(false);
+    s.click(top(false));
+    s.wait(0.5);
+    // Straight from one list to the other. The headset comes first here too.
+    s.click(top(true));
+    s.wait(0.5);
+    assert_eq!(s.size() - window_size(Page::Main, 3), vec2(0.0, BESIDE + 2.0 * AROUND + 2.0 * OPTION + ROW));
+    s.click(choice_at(0));
+    assert_eq!(s.asks(), [Ask::Input("n".into())]);
+    s.wait(0.5);
+    assert_eq!(s.words()[2..4], ["Headset", "Studio Headphones"]);
+    // Escape closes the list first, then the popup.
+    s.click(top(true));
+    s.wait(0.5);
+    s.key(Key::Escape, Default::default());
+    assert!(s.app.watching && s.app.list.is_none());
+    s.wait(0.5);
+    s.key(Key::Escape, Default::default());
+    assert!(!s.app.watching);
+}
+
+#[test]
+fn the_programs_stay_where_they_are_while_a_list_opens() {
+    let mut s = Screen::with(THREE);
+    s.open(false);
+    // From the bottom, as that's what stands on the bar.
+    // The list has a slider of its own, which is drawn before them.
+    let numbers = |s: &Screen| s.texts.iter().filter(|(t, _)| THREE.iter().any(|(_, v)| *t == v.to_string())).map(|(_, r)| (s.was.y - r.center().y).round()).collect::<Vec<_>>();
+    let before = numbers(&s);
+    s.click(top(false));
+    for _ in 0..30 {
+        s.frame(Vec::new());
+        assert_eq!(numbers(&s), before);
+    }
+    s.click(top(false));
+    for _ in 0..30 {
+        s.frame(Vec::new());
+        assert_eq!(numbers(&s), before);
+    }
+}
+
+#[test]
+fn a_double_click_swaps_the_two_favourites() {
+    let mut s = Screen::with(THREE);
+    s.tell.send(Event::Swap).unwrap();
+    s.frame(Vec::new());
+    assert_eq!(s.asks(), [Ask::Output("b".into())]);
+    s.tell.send(Event::Swap).unwrap();
     s.frame(Vec::new());
     assert_eq!(s.asks(), [Ask::Output("a".into())]);
-    s.tell.send(Event::Middle).unwrap();
-    s.frame(Vec::new());
-    assert_eq!(s.asks(), [Ask::Output("b".into())]);
 }
 
 #[test]
-fn an_unplugged_half_says_so_and_does_nothing() {
+fn a_double_click_on_the_icon_swaps_and_shows_it() {
+    let mut s = Screen::with(THREE);
+    s.tell.send(Event::Opened { menu: false }).unwrap();
+    s.frame(Vec::new());
+    s.tell.send(Event::Swap).unwrap();
+    s.tell.send(Event::Shown).unwrap();
+    s.wait(1.0);
+    assert_eq!(s.asks(), [Ask::Output("b".into())]);
+    assert!(s.app.watching, "it stays open");
+    // Not from one of the other pages: that has a switch of its own.
+    assert_eq!(s.app.page, Page::Main);
+}
+
+#[test]
+fn an_unplugged_favourite_is_left_alone() {
     let mut s = Screen::with(THREE);
     s.app.reader.state.lock().unwrap().outputs.remove(1);
-    s.open(false);
-    let right = pos2(ROOM + 220.0, ROOM + 28.0);
-    s.click(right);
+    s.tell.send(Event::Swap).unwrap();
+    s.frame(Vec::new());
     assert!(s.asks().is_empty());
-    assert!(s.words().contains(&"Unplugged"));
+    // One that's only switched off in Windows is there, and can't be used either.
+    s.app.reader.state.lock().unwrap().outputs.push(Output { off: true, ..Output::new("b", "Desk Speakers", Kind::Speakers) });
+    s.tell.send(Event::Swap).unwrap();
+    s.frame(Vec::new());
+    assert!(s.asks().is_empty());
+}
+
+#[test]
+fn without_any_device_it_says_so() {
+    let mut s = Screen::of(State::default());
+    s.open(false);
+    assert_eq!(s.words()[..2], ["None", "None"]);
+    s.click(top(true));
+    s.wait(0.5);
+    assert!(s.words().contains(&"No microphone"), "{:?}", s.words());
 }
 
 #[test]
@@ -233,7 +333,7 @@ fn many_programs_scroll_over_their_logos() {
 fn without_programs_there_is_one_volume_for_everything() {
     let mut s = Screen::with(&[]);
     s.open(false);
-    assert_eq!(s.words(), ["Headset", "Speakers", "All sound", "70"]);
+    assert_eq!(s.words(), ["Headset", "Studio Headphones", "Desk Microphone", "Microphone", "All sound", "70"]);
     s.click(at(0, 56.0));
     s.click(at(0, 30.0));
     assert_eq!(s.asks(), [Ask::WholeVolume(0), Ask::WholeMute(true)]);
@@ -250,52 +350,12 @@ fn rows_stay_put_while_it_is_open() {
         state.apps[0].volume = 11;
     }
     s.frame(Vec::new());
-    assert_eq!(s.words()[2..], ["64", "28", "11"]);
+    assert_eq!(s.words()[4..], ["64", "28", "11"]);
     s.open(false);
-    assert_eq!(s.words()[2..], ["11", "64"]);
+    assert_eq!(s.words()[4..], ["11", "64"]);
 }
 
-#[test]
-fn it_says_where_the_sound_goes_if_that_is_neither_side() {
-    let mut s = Screen::with(THREE);
-    s.app.reader.state.lock().unwrap().current = Some("c".into());
-    s.open(false);
-    let name = "A very long name for a television in the living room";
-    assert!(s.words().contains(&name), "{:?}", s.words());
-    // It stays once another is used, as the way back, and the switch stays where it is.
-    let size = s.size();
-    s.click(pos2(ROOM + 80.0, ROOM + 28.0));
-    s.wait(0.5);
-    assert_eq!(s.size(), size);
-    assert!(s.words().contains(&name), "{:?}", s.words());
-    s.click(pos2(ROOM + 150.0, ROOM + MARGIN + SWITCH + 10.0));
-    assert_eq!(s.asks(), [Ask::Output("a".into()), Ask::Output("c".into())]);
-    s.app.reader.state.lock().unwrap().current = Some("a".into());
-    s.open(false);
-    assert!(!s.words().contains(&name));
-    assert_eq!(s.size(), window_size(Page::Main, 3));
-}
 
-#[test]
-fn the_menu_has_the_other_outputs_and_the_way_to_the_chooser() {
-    let mut s = Screen::with(THREE);
-    s.open(true);
-    assert_eq!(s.words()[1..], ["Choose outputs", "Start with Windows", "Quit Mixer"]);
-    let row = |i: usize| pos2(ROOM + 100.0, ROOM + MARGIN + OPTION * (i as f32 + 0.5));
-    s.click(row(0));
-    assert_eq!(s.asks(), [Ask::Output("c".into())]);
-    s.click(row(1) + vec2(0.0, BREAK));
-    s.wait(0.5);
-    assert_eq!(s.app.page, Page::Choose(0));
-    // The other side, another output for it, and another drawing.
-    s.click(pos2(ROOM + 220.0, ROOM + 28.0));
-    assert_eq!(s.app.page, Page::Choose(1));
-    s.click(pos2(ROOM + 100.0, ROOM + 3.0 * MARGIN + SWITCH + CHIP + 2.5 * OPTION));
-    s.click(pos2(ROOM + 280.0, ROOM + 2.0 * MARGIN + SWITCH + CHIP / 2.0));
-    let half = s.app.reader.kept.lock().unwrap().switch[1].clone().unwrap();
-    assert_eq!((half.id.as_str(), half.kind), ("c", Kind::Earbuds));
-    assert!(s.asks().is_empty(), "choosing isn't switching");
-}
 
 #[test]
 fn words_stay_inside_and_never_cross() {
@@ -303,11 +363,15 @@ fn words_stay_inside_and_never_cross() {
     s.app.rows[0].name = "x".into();
     s.app.reader.state.lock().unwrap().apps[0].name = "A program with a name that goes on and on and on".into();
     s.app.reader.state.lock().unwrap().refused = true;
-    for (menu, page) in [(false, Page::Main), (true, Page::Menu), (true, Page::Choose(0))] {
+    for (menu, page) in [(false, Page::Main), (true, Page::Menu)] {
         s.open(menu);
         s.app.page = page;
         s.frame(vec![E::PointerMoved(at(0, 100.0))]);
         s.wait(0.5);
+        if page == Page::Main {
+            s.click(top(false));
+            s.wait(0.5);
+        }
         let sheet = Rect::from_min_size(Pos2::ZERO, s.size()).shrink(ROOM + 8.0);
         for (i, (text, rect)) in s.texts.iter().enumerate() {
             assert!(sheet.contains_rect(*rect), "{text} sticks out in {page:?}");
@@ -400,13 +464,13 @@ fn between_two_rows_the_wheel_turns_only_one() {
 #[test]
 fn the_icon_goes_along_without_waiting_for_windows() {
     let mut s = Screen::with(THREE);
-    s.tell.send(Event::Middle).unwrap();
+    s.tell.send(Event::Swap).unwrap();
     s.frame(Vec::new());
-    assert_eq!(s.app.reader.on_the_bar(), Some((Kind::Speakers, "Desk Speakers".into())));
+    assert_eq!(s.app.reader.on_the_bar(), Some((Kind::Speakers, "Desk Speakers · Speakers".into())));
     // Windows said no.
     s.app.reader.state.lock().unwrap().current = Some("a".into());
     s.app.reader.follow();
-    assert_eq!(s.app.reader.on_the_bar(), Some((Kind::Headset, "Studio Headphones".into())));
+    assert_eq!(s.app.reader.on_the_bar(), Some((Kind::Headset, "Headset · Studio Headphones".into())));
 }
 
 #[test]
@@ -418,7 +482,7 @@ fn rows_are_fresh_until_somebody_sees_them() {
     s.app.reader.state.lock().unwrap().apps.truncate(1);
     s.tell.send(Event::Shown).unwrap();
     s.wait(1.0);
-    assert_eq!(s.words(), ["Headset", "Speakers", "64"]);
+    assert_eq!(s.words(), ["Headset", "Studio Headphones", "Desk Microphone", "Microphone", "64"]);
 }
 
 #[test]
@@ -440,35 +504,32 @@ fn the_keyboard_gets_to_every_program() {
     s.wait(0.5);
     assert!(s.words().contains(&"10") && !s.words().contains(&"16"), "{:?}", s.words());
     // Opened again, it starts at the top without moving there.
-    s.app.scroll = 3.0 * ROW;
+    s.app.scroll[0] = 3.0 * ROW;
     s.wait(0.5);
     s.tell.send(Event::Opened { menu: false }).unwrap();
     s.frame(Vec::new());
-    assert_eq!(motion::follow(&s.ctx, scrolled(), 0.0, motion::QUICK), 0.0);
+    assert_eq!(motion::follow(&s.ctx, scrolled(0), 0.0, motion::QUICK), 0.0);
 }
 
 #[test]
-fn more_outputs_than_fit_on_the_screen_scroll() {
-    let outputs = (0..20).map(|i| Output { id: format!("o{i}"), name: format!("Output {i}"), kind: Kind::Screen, made_up: true }).collect();
-    let mut s = Screen::of(State { outputs, current: Some("o0".into()), ..Default::default() });
-    for page in [Page::Menu, Page::Choose(0)] {
-        s.open(true);
-        s.app.turn_to(&s.ctx.clone(), page);
-        s.app.free = 500;
+fn more_outputs_than_fit_scroll() {
+    let outputs = (0..20).map(|i| Output::new(&format!("o{i}"), &format!("Output {i}"), Kind::Speakers)).collect();
+    let mut s = Screen::of(State { outputs, current: Some("o3".into()), ..Default::default() });
+    for (free, rows) in [(900, CHOICES), (270, 3)] {
+        s.open(false);
+        s.app.free = free;
+        s.click(top(false));
         s.wait(0.5);
-        assert!(s.size().y - 2.0 * ROOM <= 500.0, "{page:?} is {} high", s.size().y);
+        assert!(s.size().y - 2.0 * ROOM <= free as f32, "it's {} high", s.size().y);
+        assert_eq!(s.app.choices(&s.app.state(), false), rows);
         assert!(s.words().contains(&"Output 0") && !s.words().contains(&"Output 19"));
-        assert_eq!(s.words().contains(&"Quit Mixer"), page == Page::Menu);
-        let over = pos2(ROOM + 100.0, ROOM + 200.0);
-        s.frame(vec![E::PointerMoved(over), wheel(-30.0)]);
+        s.frame(vec![E::PointerMoved(choice_at(1)), wheel(-30.0)]);
         s.wait(0.5);
         assert!(s.words().contains(&"Output 19") && !s.words().contains(&"Output 0"));
         let last = s.texts.iter().find(|(text, _)| text == "Output 19").unwrap().1.center();
         s.click(last);
-        match page {
-            Page::Menu => assert_eq!(s.asks(), [Ask::Output("o19".into())]),
-            _ => assert_eq!(s.app.reader.kept.lock().unwrap().switch[0].as_ref().unwrap().id, "o19"),
-        }
+        assert_eq!(s.asks(), [Ask::Output("o19".into())]);
+        s.app.reader.state.lock().unwrap().current = Some("o3".into());
     }
 }
 
@@ -492,7 +553,7 @@ fn focus_lost_right_after_opening_is_looked_at_again() {
     s.frame(vec![E::WindowFocused(false)]);
     s.frame(Vec::new());
     s.frame(Vec::new());
-    assert!(s.app.watching && s.delay < Duration::from_millis(300), "{:?}", s.delay);
+    assert!(s.app.watching && s.delay < Duration::from_millis(550), "{:?}", s.delay);
     s.app.opened -= Duration::from_secs(1);
     s.frame(Vec::new());
     assert!(!s.app.watching);
@@ -548,4 +609,229 @@ fn ctrl_and_plus_leave_its_size_alone() {
     s.key(Key::Plus, egui::Modifiers::COMMAND);
     s.wait(0.1);
     assert_eq!(s.ctx.zoom_factor(), 1.0);
+}
+
+#[test]
+fn a_row_stays_put_when_pointed_at() {
+    let mut s = Screen::with(THREE);
+    s.open(false);
+    let numbers = |s: &Screen| s.texts.iter().filter(|(t, _)| t.parse::<u8>().is_ok()).cloned().collect::<Vec<_>>();
+    let before = numbers(&s);
+    s.frame(vec![E::PointerMoved(at(1, 150.0))]);
+    for _ in 0..20 {
+        s.frame(Vec::new());
+        assert_eq!(numbers(&s), before);
+    }
+    // The name is there, over the slider's knob and inside its own row.
+    let name = s.texts.iter().find(|(t, _)| t == "Spotify").expect("no name").1;
+    let middle = at(1, 0.0).y;
+    assert!(name.min.y >= middle - ROW / 2.0 && name.max.y <= middle - KNOB + 1.0, "{name:?} {middle}");
+}
+
+fn settings(section: settings::Section) -> Screen {
+    let mut s = Screen::with(THREE);
+    s.open(true);
+    s.click_on("Settings");
+    assert!(s.app.settings.is_some() && !s.app.watching);
+    s.app.open_settings(&s.ctx.clone(), section);
+    s.wait(0.5);
+    s
+}
+
+#[test]
+fn a_favourite_is_chosen_in_the_settings_and_kept() {
+    let mut s = settings(settings::Section::Devices);
+    s.click_on("Favourite 2");
+    s.click_on("Monitor");
+    assert_eq!(s.app.reader.kept.lock().unwrap().switch[1].as_ref().unwrap().id, "c");
+    assert_eq!(mixer::keep::Kept::load(&s.app.reader.file).switch[1].as_ref().unwrap().id, "c");
+    s.app.close();
+    s.tell.send(Event::Swap).unwrap();
+    s.frame(Vec::new());
+    assert_eq!(s.asks(), [Ask::Output("c".into())]);
+}
+
+#[test]
+fn a_device_gets_another_name_and_drawing_and_leaves_the_list() {
+    let mut s = settings(settings::Section::Devices);
+    s.click_on("Desk Speakers");
+    s.click(s.texts.iter().filter(|(t, _)| t == "Desk Speakers").last().unwrap().1.center());
+    s.frame(vec![E::Text("Kitchen".into())]);
+    s.click_on("Earbuds");
+    s.click_on("In the list");
+    let prefs = s.app.prefs.clone();
+    assert_eq!((prefs.called["b"].as_str(), prefs.drawn["b"], prefs.away.contains("b")), ("Kitchen", Kind::Earbuds, true));
+    assert_eq!(mixer::keep::Kept::load(&s.app.reader.file).prefs, prefs);
+    // Escape closes that first, and then the window.
+    s.key(Key::Escape, Default::default());
+    assert!(s.app.settings.is_some());
+    s.key(Key::Escape, Default::default());
+    assert!(s.app.settings.is_none());
+    s.open(false);
+    s.click(top(false));
+    s.wait(0.5);
+    assert!(!s.words().contains(&"Kitchen") && !s.words().contains(&"Desk Speakers"), "{:?}", s.words());
+}
+
+#[test]
+fn a_click_beside_what_is_open_only_closes_that() {
+    let mut s = settings(settings::Section::Devices);
+    s.click_on("Desk Speakers");
+    assert!(s.words().contains(&"In the list"));
+    // Right on something else to press.
+    let there = s.texts.iter().find(|(t, _)| t == "General").unwrap().1.center();
+    s.click(there);
+    s.wait(0.3);
+    assert!(!s.words().contains(&"In the list") && s.app.settings.as_ref().unwrap().section == settings::Section::Devices);
+}
+
+#[test]
+fn a_program_is_kept_out_of_the_popup_and_comes_back() {
+    let mut s = settings(settings::Section::Apps);
+    s.click_on("Spotify");
+    s.app.close();
+    s.open(false);
+    assert_eq!(s.words()[4..], ["64", "80"]);
+    // It isn't playing any more, and is still there to be brought back.
+    s.app.reader.state.lock().unwrap().apps.remove(1);
+    s.app.open_settings(&s.ctx.clone(), settings::Section::Apps);
+    s.wait(0.5);
+    s.click_on("Spotify");
+    assert!(s.app.prefs.hidden.is_empty());
+}
+
+#[test]
+fn a_shortcut_is_pressed_to_be_set() {
+    let both = egui::Modifiers { ctrl: true, alt: true, ..Default::default() };
+    let mut s = settings(settings::Section::General);
+    s.click_on("Mute microphone");
+    s.key(Key::M, egui::Modifiers { ctrl: true, ..Default::default() });
+    s.wait(0.1);
+    assert!(s.app.prefs.keys[2].is_none() && s.words().contains(&"Hold two of Ctrl, Alt and Shift"), "{:?}", s.words());
+    s.key(Key::M, both);
+    s.wait(0.1);
+    assert_eq!(s.app.prefs.keys, [None, None, Some((3, 0x4D))]);
+    assert!(s.words().contains(&"Ctrl + Alt + M"));
+    // The same keys for something else are taken from the first.
+    s.click_on("Swap output");
+    s.key(Key::M, both);
+    assert_eq!(s.app.prefs.keys, [None, Some((3, 0x4D)), None]);
+    s.tell.send(Event::Refused(1)).unwrap();
+    s.wait(0.1);
+    assert!(s.words().contains(&"Ctrl + Alt + M is taken"));
+    s.click_on("No shortcut: Swap output");
+    assert_eq!(s.app.prefs.keys, [None; 3]);
+    s.tell.send(Event::Keys(2)).unwrap();
+    s.frame(Vec::new());
+    assert_eq!(s.asks(), [Ask::TalkMute(true)]);
+    assert_eq!(s.app.reader.on_the_bar(), Some((Kind::Mic, "Microphone muted".into())));
+}
+
+#[test]
+fn everything_goes_back_only_when_asked_twice() {
+    let mut s = settings(settings::Section::General);
+    s.click_on("Double-click the icon to swap");
+    assert!(!s.app.prefs.swap);
+    s.app.close();
+    s.tell.send(Event::Swap).unwrap();
+    s.frame(Vec::new());
+    assert!(s.asks().is_empty());
+    s.app.open_settings(&s.ctx.clone(), settings::Section::General);
+    s.click_on("Advanced options");
+    s.click_on("Reset settings");
+    assert!(!s.app.prefs.swap);
+    s.click_on("Reset settings");
+    assert_eq!(s.app.prefs, Prefs::default());
+}
+
+#[test]
+fn the_popup_is_the_way_the_settings_say() {
+    let mut s = settings(settings::Section::Popup);
+    for what in ["Always", "4", "All sound on top", "Show numbers", "Scroll wheel step 10", "Advanced options", "Close after choosing"] {
+        s.click_on(what);
+    }
+    s.app.close();
+    s.open(false);
+    assert_eq!(s.words()[4..], ["All sound", "Discord", "Spotify", "Steam"]);
+    s.frame(vec![E::PointerMoved(at(1, 150.0)), wheel(-1.0)]);
+    assert_eq!(s.asks(), [Ask::Volume("discord.exe".into(), 54)]);
+    s.click(top(false));
+    s.wait(0.5);
+    assert!(s.app.watching);
+    s.click(choice_at(1));
+    assert!(!s.app.watching, "it should have closed");
+}
+
+#[test]
+fn the_settings_fit_and_rest() {
+    use settings::Section::*;
+    for section in [Devices, Apps, Popup, General, About] {
+        let mut s = settings(section);
+        if matches!(section, Popup | General) {
+            s.click_on("Advanced options");
+        }
+        s.wait(0.5);
+        assert!(s.delay > Duration::from_secs(3600), "{section:?} wants another frame in {:?}", s.delay);
+        let window = Rect::from_min_size(Pos2::ZERO, settings::SETTINGS).shrink(12.0);
+        for (i, (text, rect)) in s.texts.iter().enumerate() {
+            assert!(window.contains_rect(*rect), "{text} sticks out in {section:?}");
+            assert!(s.texts[i + 1..].iter().all(|(_, other)| !other.shrink(1.0).intersects(*rect)), "{text} runs into something in {section:?}");
+        }
+    }
+}
+
+#[test]
+fn sounds_are_off_until_somebody_turns_them_on() {
+    let mut s = settings(settings::Section::General);
+    s.tell.send(Event::Keys(2)).unwrap();
+    s.frame(Vec::new());
+    assert!(s.app.rung.is_empty());
+    s.click_on("Sounds Quiet");
+    assert_eq!((s.app.prefs.sounds, s.app.rung.as_slice()), (1, &[Chime::Swap][..]));
+    s.app.rung.clear();
+    s.app.close();
+    s.open(false);
+    s.click(at(0, 24.0));
+    s.click(at(0, 24.0));
+    s.tell.send(Event::Keys(1)).unwrap();
+    s.frame(Vec::new());
+    assert_eq!(s.app.rung, [Chime::Mute, Chime::Unmute, Chime::Swap]);
+    // Letting go of everything's volume says how loud that is; a program's says nothing.
+    s.app.rung.clear();
+    s.click(at(0, 100.0));
+    s.wait(1.0);
+    s.click(top(false));
+    s.wait(0.5);
+    let foot = s.app.drawer - AROUND - ROW / 2.0;
+    s.click(pos2(ROOM + 150.0, ROOM + MARGIN + SWITCH + foot));
+    assert_eq!(s.app.rung, [Chime::Level]);
+}
+
+#[test]
+fn a_slider_glides_and_is_never_behind_the_pointer() {
+    let mut s = Screen::with(THREE);
+    s.open(false);
+    s.frame(vec![E::PointerMoved(at(0, 150.0))]);
+    s.wait(0.5);
+    s.frame(vec![wheel(5.0)]);
+    // The number is right at once, and the knob is on its way.
+    s.frame(Vec::new());
+    assert!(s.words().contains(&"74") && s.delay < Duration::from_millis(20));
+    s.wait(0.5);
+    assert!(s.delay > Duration::from_secs(3600));
+}
+
+#[test]
+fn a_popup_without_the_focus_goes_when_someone_clicks_beside_it() {
+    let mut s = Screen::with(THREE);
+    s.open(false);
+    s.asked.try_iter().for_each(drop);
+    s.tell.send(Event::Beside).unwrap();
+    s.frame(Vec::new());
+    assert_eq!(s.asked.try_iter().collect::<Vec<_>>(), [Ask::Watch(false)], "it closed");
+    // The settings are an ordinary window, and stay.
+    let mut s = settings(settings::Section::Devices);
+    s.tell.send(Event::Beside).unwrap();
+    s.wait(0.2);
+    assert!(s.app.settings.is_some());
 }

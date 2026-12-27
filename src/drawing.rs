@@ -65,6 +65,11 @@ pub fn of(kind: Kind) -> Vec<Line> {
             open(arc((-0.4, 0.0), 8.6, 0.13, 0.37)),
         ],
         Kind::Screen => vec![boxed((0.0, -1.8), (18.0, 12.4), 2.6), open(vec![(-4.0, 8.4), (4.0, 8.4)])],
+        Kind::Mic => {
+            let mut bow = vec![(-6.6, -1.0)];
+            bow.extend(arc((0.0, -1.0), 6.6, 0.75, 0.25));
+            vec![boxed((0.0, -3.9), (6.6, 11.2), 3.3), open(bow), open(vec![(0.0, 5.6), (0.0, 9.0)])]
+        }
         Kind::Earbuds => [-1.0, 1.0]
             .into_iter()
             .flat_map(|side| {
@@ -74,6 +79,38 @@ pub fn of(kind: Kind) -> Vec<Line> {
             })
             .collect(),
     }
+}
+
+/// A microphone with a line through it, which has some room on both sides.
+pub fn muted() -> Vec<Line> {
+    let (from, to) = ((-8.0f32, -8.4f32), (8.0f32, 9.2f32));
+    let long = (to.0 - from.0).hypot(to.1 - from.1);
+    let clear = |p: &(f32, f32)| ((to.0 - from.0) * (p.1 - from.1) - (to.1 - from.1) * (p.0 - from.0)).abs() / long > 2.6;
+    let mut lines = vec![open(vec![from, to])];
+    for line in of(Kind::Mic) {
+        // Closely enough that it ends right where the room begins.
+        let mut corners = line.points;
+        if line.closed {
+            corners.push(corners[0]);
+        }
+        let mut part = Vec::new();
+        for two in corners.windows(2) {
+            for step in 0..=12 {
+                let at = step as f32 / 12.0;
+                let p = (two[0].0 + (two[1].0 - two[0].0) * at, two[0].1 + (two[1].1 - two[0].1) * at);
+                if clear(&p) {
+                    if part.last() != Some(&p) {
+                        part.push(p);
+                    }
+                } else if !part.is_empty() {
+                    lines.push(open(std::mem::take(&mut part)));
+                }
+            }
+        }
+        lines.push(open(part));
+    }
+    lines.retain(|line| line.points.len() > 1);
+    lines
 }
 
 /// Red, green, blue and how solid, from the top: these lines in one colour, `part` of the square high.

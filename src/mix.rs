@@ -9,6 +9,8 @@ pub enum Kind {
     Speakers,
     Screen,
     Earbuds,
+    /// Not an output, but it's in the same lists.
+    Mic,
 }
 
 impl Kind {
@@ -18,8 +20,9 @@ impl Kind {
         match self {
             Self::Headset => "Headset",
             Self::Speakers => "Speakers",
-            Self::Screen => "Screen",
+            Self::Screen => "Monitor",
             Self::Earbuds => "Earbuds",
+            Self::Mic => "Microphone",
         }
     }
 
@@ -37,6 +40,7 @@ impl Kind {
     }
 }
 
+/// An output, or a microphone.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Output {
     pub id: String,
@@ -45,12 +49,44 @@ pub struct Output {
     pub kind: Kind,
     /// Made by another program, such as SteelSeries Sonar, and passed on from there.
     pub made_up: bool,
+    /// The real one behind a made-up one, if that's known.
+    pub behind: Option<String>,
+    /// Switched off in Windows. It's there, but can't be chosen.
+    pub off: bool,
+    /// What its owner calls it, which drawing it was given, and whether it's kept out of the lists. See `keep::Prefs`.
+    pub called: Option<String>,
+    pub drawn: Option<Kind>,
+    pub hidden: bool,
+}
+
+impl Output {
+    pub fn new(id: &str, name: &str, kind: Kind) -> Self {
+        Self { id: id.into(), name: name.into(), kind, made_up: false, behind: None, off: false, called: None, drawn: None, hidden: false }
+    }
+
+    /// Which of SteelSeries Sonar's own it is, such as "Gaming".
+    pub fn sonar(&self) -> Option<&str> {
+        self.name.strip_prefix("SteelSeries Sonar - ")
+    }
+
+    /// Sonar has one for each sort of sound, and all but these belong to programs, not to people.
+    fn aside(&self, input: bool) -> bool {
+        self.sonar().is_some_and(|role| role != if input { "Microphone" } else { "Gaming" })
+    }
+}
+
+/// How something is shown: what it is, and under that what sets it apart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Face {
+    pub kind: Kind,
+    pub name: String,
+    pub under: String,
 }
 
 /// "Headphones (HyperX Cloud Alpha Wireless)" is a HyperX Cloud Alpha Wireless, but "Sonar - Gaming (Sonar Virtual Audio
 /// Device)" is Sonar - Gaming. What Windows calls everything says nothing.
 pub fn short_name(full: &str) -> String {
-    const PLAIN: &[&str] = &["headphones", "headset", "speakers", "speaker", "headset earphone", "digital output", "digital audio", "line out", "output", "earphones"];
+    const PLAIN: &[&str] = &["headphones", "headset", "speakers", "speaker", "headset earphone", "digital output", "digital audio", "line out", "output", "earphones", "microphone", "microphone array", "headset microphone", "internal microphone", "mic in", "line in"];
     let Some((what, of)) = full.strip_suffix(')').and_then(|rest| rest.split_once(" (")) else { return full.trim().to_owned() };
     // Windows numbers a second one of the same: "Speakers (2- Yeti X)", "1 - LG ULTRAGEAR".
     let plain = |text: &str| {
@@ -102,11 +138,16 @@ pub struct Whole {
 pub struct State {
     pub outputs: Vec<Output>,
     pub current: Option<String>,
+    pub mics: Vec<Output>,
+    pub mic: Option<String>,
     pub apps: Vec<App>,
-    /// The volume of everything on the chosen output.
+    /// The volume of everything on the chosen output, and of the microphone.
     pub whole: Whole,
+    pub talk: Whole,
     /// Windows wouldn't change the output.
     pub refused: bool,
+    /// Whether all of Sonar's are wanted in the lists.
+    pub every: bool,
 }
 
 impl State {
@@ -114,13 +155,99 @@ impl State {
         self.outputs.iter().find(|output| output.id == id)
     }
 
+    fn all(&self, input: bool) -> &[Output] {
+        if input { &self.mics } else { &self.outputs }
+    }
+
+    fn used(&self, input: bool) -> Option<&String> {
+        if input { self.mic.as_ref() } else { self.current.as_ref() }
+    }
+
+    /// What there is to choose from: Sonar first, then what's for the ears, and at the end what's switched off.
+    pub fn choices(&self, input: bool) -> Vec<&Output> {
+        let used = self.used(input);
+        let mut all = self.known(input);
+        all.retain(|o| !o.hidden || Some(&o.id) == used);
+        all
+    }
+
+    /// The same with what's hidden.
+    pub fn known(&self, input: bool) -> Vec<&Output> {
+        let used = self.used(input);
+        let mut all: Vec<&Output> = self.all(input).iter().filter(|o| self.every || !o.aside(input) || Some(&o.id) == used).collect();
+        all.sort_by_key(|o| (o.off, o.sonar().is_none(), !matches!(self.kind(o), Kind::Headset | Kind::Earbuds)));
+        all
+    }
+
+    /// What's in use now.
+    pub fn using(&self, input: bool) -> Option<&Output> {
+        let used = self.used(input)?;
+        self.all(input).iter().find(|o| o.id == *used)
+    }
+
+    /// Windows doesn't say that a microphone is a headset's, but it's called the same.
+    fn kind(&self, one: &Output) -> Kind {
+        if let Some(drawn) = one.drawn {
+            return drawn;
+        }
+        let headset = one.kind == Kind::Mic && self.outputs.iter().any(|o| o.name == one.name && o.kind == Kind::Headset);
+        if headset { Kind::Headset } else { one.kind }
+    }
+
+    /// "Headset" says more than "HyperX Cloud Alpha Wireless", as long as there's only one.
+    fn plain(&self, one: &Output) -> String {
+        if let Some(called) = &one.called {
+            return called.clone();
+        }
+        let input = self.mics.iter().any(|o| o.id == one.id);
+        let short = |o: &Output| match self.kind(o) {
+            kind @ (Kind::Headset | Kind::Earbuds | Kind::Screen) => kind.name().to_owned(),
+            _ => o.name.clone(),
+        };
+        let name = short(one);
+        let alike = self.all(input).iter().any(|o| o.id != one.id && !o.made_up && !o.off && short(o) == name);
+        if alike && !one.off { one.name.clone() } else { name }
+    }
+
+    pub fn face(&self, one: &Output) -> Face {
+        let input = self.mics.iter().any(|o| o.id == one.id);
+        if let Some(role) = one.sonar() {
+            let behind = one.behind.as_ref().and_then(|id| self.all(input).iter().find(|o| o.id == *id));
+            let usual = !one.aside(input);
+            return match behind {
+                Some(real) => Face { kind: one.drawn.unwrap_or_else(|| self.kind(real)), name: one.called.clone().unwrap_or_else(|| self.plain(real)), under: if usual { "Sonar".into() } else { format!("Sonar {role}") } },
+                None => Face { kind: self.kind(one), name: one.called.clone().unwrap_or_else(|| "Sonar".into()), under: role.into() },
+            };
+        }
+        let (kind, name) = (self.kind(one), self.plain(one));
+        let under = if one.off {
+            "Off in Windows".into()
+        } else if self.all(input).iter().any(|o| o.sonar().is_some() && o.behind.as_ref() == Some(&one.id)) {
+            "Without Sonar".into()
+        } else if self.is_socket(one) && one.called.is_none() {
+            "Headphone socket".into()
+        } else if name != one.name {
+            one.name.clone()
+        } else if name == kind.name() {
+            String::new()
+        } else {
+            kind.name().into()
+        };
+        Face { kind, name, under }
+    }
+
+    /// Microphones such as the Yeti have a socket for headphones, and Windows calls that speakers.
+    pub fn is_socket(&self, one: &Output) -> bool {
+        one.kind == Kind::Speakers && self.mics.iter().any(|mic| mic.name == one.name)
+    }
+
     pub fn chosen(&self) -> Option<&Output> {
         self.output(self.current.as_deref()?)
     }
 }
 
-/// How long a program that has gone quiet stays, in seconds.
-const STAYS: u64 = 30 * 60;
+/// How long a program that has gone quiet stays, in seconds, unless its owner wants something else.
+pub const STAYS: u64 = 30 * 60;
 
 /// Programs that only pass on what others play. Turning those down turns everything down.
 const PASSING_ON: &[&str] = &["steelseriessonar.exe", "voicemeeter.exe", "voicemeeterpro.exe", "voicemeeter8.exe", "wavelink.exe", "audiodg.exe"];
@@ -146,9 +273,9 @@ pub fn where_it_plays(streams: &[Stream], key: &str, current: Option<&str>) -> O
 }
 
 /// How long until a program has been quiet for long enough to go, in seconds. Nothing else would say so.
-pub fn until_one_goes(streams: &[Stream], now: u64) -> Option<u64> {
+pub fn until_one_goes(streams: &[Stream], now: u64, stays: u64) -> Option<u64> {
     let quiet = streams.iter().filter(|stream| !stream.playing).filter_map(|stream| stream.heard);
-    quiet.map(|at| at + STAYS + 1).filter(|goes| *goes > now).map(|goes| goes - now).min()
+    quiet.map(|at| at + stays + 1).filter(|goes| *goes > now).map(|goes| goes - now).min()
 }
 
 pub fn percent(volume: f32) -> u8 {
@@ -156,7 +283,7 @@ pub fn percent(volume: f32) -> u8 {
 }
 
 /// The rows: what plays now, then what did a moment ago. If that's nothing, whatever could play.
-pub fn apps(streams: &[Stream], outputs: &[Output], current: Option<&str>, now: u64, name: impl Fn(&str) -> String) -> Vec<App> {
+pub fn apps(streams: &[Stream], outputs: &[Output], current: Option<&str>, (now, stays): (u64, u64), name: impl Fn(&str) -> String) -> Vec<App> {
     let mut keys: Vec<String> = Vec::new();
     for stream in streams {
         let key = key(&stream.path);
@@ -175,10 +302,24 @@ pub fn apps(streams: &[Stream], outputs: &[Output], current: Option<&str>, now: 
             Some((playing, heard, app))
         })
         .collect();
-    let lately = |(playing, heard, _): &(bool, Option<u64>, App)| *playing || heard.is_some_and(|at| now.saturating_sub(at) <= STAYS);
+    let lately = |(playing, heard, _): &(bool, Option<u64>, App)| *playing || heard.is_some_and(|at| now.saturating_sub(at) <= stays);
     if rows.iter().any(lately) {
         rows.retain(lately);
     }
     rows.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)).then_with(|| a.2.name.to_lowercase().cmp(&b.2.name.to_lowercase())));
     rows.into_iter().map(|(.., app)| app).collect()
+}
+
+/// A made-up PC, for pictures and for trying things out.
+pub fn made_up_devices() -> (Vec<Output>, Vec<Output>) {
+    let sonar = |id: &str, role: &str, kind, behind: &str| Output { made_up: true, behind: Some(behind.into()), ..Output::new(id, &format!("SteelSeries Sonar - {role}"), kind) };
+    let outputs = vec![
+        Output::new("headset", "Studio Wireless", Kind::Headset),
+        sonar("sonar", "Gaming", Kind::Headset, "headset"),
+        Output::new("socket", "Yeti X", Kind::Speakers),
+        sonar("sonar chat", "Chat", Kind::Headset, "headset"),
+        Output { off: true, ..Output::new("screen", "Wide Screen", Kind::Screen) },
+    ];
+    let mics = vec![sonar("sonar mic", "Microphone", Kind::Mic, "yeti"), Output::new("yeti", "Yeti X", Kind::Mic), Output::new("headset mic", "Studio Wireless", Kind::Mic)];
+    (outputs, mics)
 }

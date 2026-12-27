@@ -121,27 +121,13 @@ fn looked_up((size, dots): &([usize; 2], Vec<Color32>), u: f32, v: f32) -> [f32;
 
 const GREEN_WALL: Color32 = Color32::from_rgb(0x49, 0x69, 0x5F);
 
-fn made_up(apps: &[(&str, u8)], current: &str) -> State {
-    let output = |id: &str, name: &str, kind, made_up| Output { id: id.into(), name: name.into(), kind, made_up };
-    let outputs = vec![
-        output("a", "Studio Headphones", Kind::Headset, false),
-        output("b", "Desk Speakers", Kind::Speakers, false),
-        output("c", "Living Room TV", Kind::Screen, false),
-        output("d", "Travel Buds", Kind::Earbuds, false),
-        output("e", "SteelMaker Mixdeck - Gaming", Kind::Speakers, true),
-    ];
+fn made_up(apps: &[(&str, u8)]) -> State {
+    let (outputs, mics) = mixer::mix::made_up_devices();
     let apps = apps
         .iter()
         .map(|(name, volume)| Row { key: format!("{}.exe", name.to_lowercase()), name: name.to_string(), path: String::new(), volume: *volume, muted: false, playing: true, elsewhere: None, peak: 0.0 })
         .collect();
-    State { outputs, current: Some(current.into()), apps, whole: Whole { volume: 70, muted: false }, refused: false }
-}
-
-/// Four outputs, as there's nothing made up by another program in these.
-fn plain(apps: &[(&str, u8)]) -> State {
-    let mut state = made_up(apps, "a");
-    state.outputs.pop();
-    state
+    State { outputs, current: Some("sonar".into()), mics, mic: Some("sonar mic".into()), apps, whole: Whole { volume: 70, muted: false }, talk: Whole { volume: 85, muted: false }, ..Default::default() }
 }
 
 #[test]
@@ -158,63 +144,103 @@ fn pictures() {
     const DESIGN: &[(&str, u8)] = &[("Discord", 64), ("Spotify", 28), ("Steam", 80)];
     const THREE: &[(&str, u8)] = &[("Discord", 64), ("Spotify", 28), ("Steam", 100)];
 
-    save("0 design", &start(plain(DESIGN), false));
-    save("1 playing", &start(plain(THREE), false));
-
-    let mut state = plain(THREE);
+    let press = |screen: &mut Screen, input: bool| {
+        screen.click(pos2(ROOM + if input { 230.0 } else { 80.0 }, ROOM + MARGIN + SWITCH / 2.0));
+        screen.wait(0.5);
+    };
+    save("1 closed", &start(made_up(DESIGN), false));
+    let mut screen = start(made_up(DESIGN), false);
+    press(&mut screen, false);
+    save("2 output", &screen);
+    press(&mut screen, true);
+    save("3 input", &screen);
+    save("4 nothing playing", &start(made_up(&[]), false));
+    save("5 menu", &start(made_up(DESIGN), true));
+    let mut state = made_up(THREE);
     state.apps[1].muted = true;
     let mut screen = start(state, false);
     screen.point("Discord");
-    save("2 muted and pointed at", &screen);
+    save("6 muted and pointed at", &screen);
 
-    save("3 somewhere else", &start(made_up(THREE, "e"), false));
-    save("4 nothing playing", &start(plain(&[]), false));
-    save("5 menu", &start(plain(THREE), true));
-
-    let mut screen = start(plain(THREE), true);
-    screen.app.page = Page::Choose(0);
+    // The settings, page by page.
+    const MORE: &[(&str, u8)] = &[("Discord", 64), ("Spotify", 28), ("Steam", 80), ("Chrome", 97), ("Zoom", 12), ("Slack", 40), ("Vlc", 5), ("Starfall", 50)];
+    let settings = |section: settings::Section| {
+        let mut screen = start(made_up(MORE), true);
+        screen.app.open_settings(&screen.ctx.clone(), section);
+        screen.wait(0.5);
+        screen
+    };
+    use settings::Section;
+    let mut screen = settings(Section::Devices);
+    save("s1 devices", &screen);
+    screen.click_on("Favourite 2");
+    save("s2 favourite", &screen);
+    screen.app.close();
+    let mut screen = settings(Section::Devices);
+    screen.click_on("Yeti X Headphone socket");
+    save("s3 one device", &screen);
+    let mut screen = settings(Section::Apps);
+    screen.click_on("Slack");
+    screen.click_on("Zoom");
+    save("s4 apps", &screen);
+    let mut screen = start(made_up(&[]), true);
+    screen.app.open_settings(&screen.ctx.clone(), Section::Apps);
     screen.wait(0.5);
-    save("6 choose outputs", &screen);
+    save("s5 no apps", &screen);
+    let mut screen = settings(Section::Popup);
+    save("s6 popup", &screen);
+    screen.click_on("Advanced options");
+    save("s7 popup advanced", &screen);
+    let mut screen = settings(Section::General);
+    screen.app.prefs.keys = [Some((3, 0x4D)), None, None];
+    screen.click_on("Mute microphone");
+    save("s8 general", &screen);
+    screen.click_on("Advanced options");
+    save("s9 general advanced", &screen);
+    save("sA about", &settings(Section::About));
+
+    // What they change.
+    let mut screen = start(made_up(DESIGN), false);
+    (screen.app.prefs.names, screen.app.prefs.whole) = (true, true);
+    screen.open(false);
+    save("p1 names and all sound", &screen);
+    let mut state = made_up(DESIGN);
+    state.talk.muted = true;
+    let mut screen = start(state, false);
+    press(&mut screen, true);
+    save("p2 muted microphone", &screen);
+    let mut screen = start(made_up(MORE), false);
+    (screen.app.prefs.rows, screen.app.prefs.numbers) = (8, false);
+    screen.open(false);
+    save("p3 eight without numbers", &screen);
 
     // Not for the owner: what's likely to go wrong.
-    let mut screen = start(made_up(THREE, "e"), true);
-    save("x1 menu somewhere else", &screen);
-    screen.app.page = Page::Choose(1);
-    screen.wait(0.5);
-    save("x2 choose somewhere else", &screen);
-    save("x3 nothing somewhere else", &start(made_up(&[], "e"), false));
-    let mut state = made_up(&[("Discord", 0), ("Spotify", 3), ("Steam", 100), ("Chrome", 97), ("Unknown", 50), ("Zoom", 12), ("Slack", 40), ("Vlc", 5)], "e");
+    let mut state = made_up(&[("Discord", 0), ("Spotify", 3), ("Steam", 100), ("Chrome", 97), ("Unknown", 50), ("Zoom", 12), ("Slack", 40), ("Vlc", 5)]);
     (state.apps[0].peak, state.apps[2].peak, state.apps[4].peak) = (0.5, 0.4, 0.2);
-    state.outputs[4].name = "A very long name for a television in the living room".into();
+    state.outputs.extend((0..5).map(|i| Output::new(&format!("x{i}"), "A very long name for a television in the living room", if i % 2 == 0 { Kind::Speakers } else { Kind::Earbuds })));
+    state.current = Some("x0".into());
     state.refused = true;
     let mut screen = start(state, false);
     screen.point("Unknown");
-    save("x4 many", &screen);
+    save("x1 many", &screen);
+    press(&mut screen, false);
+    save("x2 many open", &screen);
+    let mut state = made_up(THREE);
+    state.current = Some("sonar chat".into());
+    state.outputs.iter_mut().chain(&mut state.mics).for_each(|o| o.behind = None);
+    let mut screen = start(state, false);
+    press(&mut screen, false);
+    save("x3 sonar says nothing", &screen);
+    save("x4 nothing at all", &start(State::default(), false));
 
-    let mut screen = start(made_up(THREE, "e"), false);
-    screen.click(pos2(ROOM + 80.0, ROOM + 28.0));
-    screen.app.reader.state.lock().unwrap().current = Some("a".into());
-    screen.wait(0.5);
-    save("x5 and back", &screen);
-    screen.frame(vec![E::PointerMoved(pos2(ROOM + 150.0, ROOM + MARGIN + SWITCH + 10.0))]);
-    screen.wait(0.5);
-    save("x6 and back pointed at", &screen);
-
-    // In between: another output lights up, the name comes, and it opens.
-    let mut screen = start(plain(THREE), false);
-    screen.click(pos2(ROOM + 220.0, ROOM + 40.0));
-    for at in 0..4 {
-        save(&format!("y switch {at}"), &screen);
+    // In between: a list opens, the name comes, and it opens.
+    let mut screen = start(made_up(THREE), false);
+    screen.click(pos2(ROOM + 80.0, ROOM + 33.0));
+    for at in 0..5 {
+        save(&format!("y list {at}"), &screen);
         screen.wait(0.04);
     }
-    let mut screen = start(plain(THREE), false);
-    let row = pos2(ROOM + 150.0, ROOM + MARGIN + SWITCH + ABOVE + ROW / 2.0);
-    screen.frame(vec![E::PointerMoved(row)]);
-    for at in 0..4 {
-        save(&format!("y name {at}"), &screen);
-        screen.wait(0.04);
-    }
-    let mut screen = start(plain(THREE), false);
+    let mut screen = start(made_up(THREE), false);
     motion::begin(&screen.ctx, opening());
     for at in 0..4 {
         screen.frame(Vec::new());
@@ -224,17 +250,28 @@ fn pictures() {
 }
 
 impl Screen {
+    /// Presses what a screen reader knows by this name.
+    pub fn click_on(&mut self, name: &str) {
+        self.frame(Vec::new());
+        let told = self.told.as_ref().expect("nothing was told");
+        let found = told.nodes.iter().map(|(_, node)| node).filter(|node| node.label().is_some_and(|label| label.starts_with(name)));
+        let place = found.filter_map(|node| node.bounds()).next().unwrap_or_else(|| panic!("there's no {name}"));
+        let at = pos2(((place.x0 + place.x1) / 2.0) as f32, ((place.y0 + place.y1) / 2.0) as f32);
+        self.click(at);
+        self.wait(0.5);
+    }
+
     /// Puts the pointer on a program's slider.
     fn point(&mut self, name: &str) {
         let row = self.app.rows.iter().position(|row| row.name == name).unwrap();
-        self.frame(vec![E::PointerMoved(super::tests::at(row, 150.0) + vec2(0.0, if self.app.aside.is_some() { PLACE } else { 0.0 }))]);
+        self.frame(vec![E::PointerMoved(super::tests::at(row, 150.0))]);
         self.wait(0.5);
     }
 }
 
 #[test]
 fn a_picture_has_the_colours_that_were_drawn() {
-    let mut screen = Screen::scaled(plain(&[]), 2.0);
+    let mut screen = Screen::scaled(made_up(&[]), 2.0);
     screen.open(false);
     let picture = screen.paper.draw(&screen.ctx, screen.size(), 2.0, GREEN_WALL);
     let dot = |x: f32, y: f32| picture.get_pixel((x * 2.0) as u32, (y * 2.0) as u32).0;

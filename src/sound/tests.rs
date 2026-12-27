@@ -24,6 +24,9 @@ struct Program {
 #[derive(Default)]
 struct World {
     outputs: Vec<&'static str>,
+    mics: Vec<&'static str>,
+    /// The microphone for everything, for media and for calls.
+    mic: [String; 3],
     /// For everything, for media and for calls.
     chosen: [String; 3],
     programs: Vec<Rc<RefCell<Program>>>,
@@ -31,6 +34,8 @@ struct World {
     age: u32,
     off: bool,
     whole: f32,
+    /// How loud the microphones are, whether they're muted, and how many listen to that.
+    talk: (f32, bool, usize),
     /// Won't change the output for this one.
     refuses: Option<ERole>,
     /// Says yes, and does nothing.
@@ -64,19 +69,22 @@ fn no<T>() -> Result<T> {
 struct Devices;
 
 impl IMMDeviceEnumerator_Impl for Devices_Impl {
-    fn EnumAudioEndpoints(&self, _: EDataFlow, _: DEVICE_STATE) -> Result<IMMDeviceCollection> {
+    fn EnumAudioEndpoints(&self, flow: EDataFlow, state: DEVICE_STATE) -> Result<IMMDeviceCollection> {
+        if flow == eCapture || state != DEVICE_STATE_ACTIVE {
+            return Ok(All(if flow == eCapture { world(|w| w.mics.clone()) } else { Vec::new() }).into());
+        }
         world(|w| w.looks += 1);
         if let Some(meanwhile) = world(|w| w.meanwhile.take()) {
             meanwhile();
         }
         Ok(All(world(|w| w.outputs.clone())).into())
     }
-    fn GetDefaultAudioEndpoint(&self, _: EDataFlow, role: ERole) -> Result<IMMDevice> {
-        let id = world(|w| w.chosen[role.0 as usize].clone());
+    fn GetDefaultAudioEndpoint(&self, flow: EDataFlow, role: ERole) -> Result<IMMDevice> {
+        let id = world(|w| if flow == eCapture { &w.mic } else { &w.chosen }[role.0 as usize].clone());
         if id.is_empty() { Err(E_FAIL.into()) } else { Ok(Device(id).into()) }
     }
-    fn GetDevice(&self, _: &PCWSTR) -> Result<IMMDevice> {
-        no()
+    fn GetDevice(&self, id: &PCWSTR) -> Result<IMMDevice> {
+        Ok(Device(unsafe { id.to_string() }.unwrap()).into())
     }
     fn RegisterEndpointNotificationCallback(&self, _: Ref<IMMNotificationClient>) -> Result<()> {
         Ok(())
@@ -107,7 +115,7 @@ impl IMMDevice_Impl for Device_Impl {
         if off {
             return Err(E_FAIL.into());
         }
-        let made: IUnknown = if unsafe { *what } == IAudioEndpointVolume::IID { IAudioEndpointVolume::from(Loud(age)).into() } else { IAudioSessionManager2::from(Manager(self.0.clone(), age)).into() };
+        let made: IUnknown = if unsafe { *what } == IAudioEndpointVolume::IID { IAudioEndpointVolume::from(Loud(age, world(|w| w.mics.contains(&self.0.as_str())))).into() } else { IAudioSessionManager2::from(Manager(self.0.clone(), age)).into() };
         unsafe { made.query(what, to).ok() }
     }
     fn OpenPropertyStore(&self, _: STGM) -> Result<IPropertyStore> {
@@ -259,14 +267,16 @@ impl IAudioMeterInformation_Impl for Control_Impl {
 }
 
 #[implement(IAudioEndpointVolume)]
-struct Loud(u32);
+struct Loud(u32, bool);
 
 impl IAudioEndpointVolume_Impl for Loud_Impl {
     fn RegisterControlChangeNotify(&self, _: Ref<IAudioEndpointVolumeCallback>) -> Result<()> {
-        no()
+        world(|w| w.talk.2 += 1);
+        Ok(())
     }
     fn UnregisterControlChangeNotify(&self, _: Ref<IAudioEndpointVolumeCallback>) -> Result<()> {
-        no()
+        world(|w| w.talk.2 -= 1);
+        Ok(())
     }
     fn GetChannelCount(&self) -> Result<u32> {
         no()
@@ -276,7 +286,7 @@ impl IAudioEndpointVolume_Impl for Loud_Impl {
     }
     fn SetMasterVolumeLevelScalar(&self, to: f32, _: *const GUID) -> Result<()> {
         alive(self.0)?;
-        world(|w| w.whole = to);
+        world(|w| *if self.1 { &mut w.talk.0 } else { &mut w.whole } = to);
         Ok(())
     }
     fn GetMasterVolumeLevel(&self) -> Result<f32> {
@@ -284,7 +294,7 @@ impl IAudioEndpointVolume_Impl for Loud_Impl {
     }
     fn GetMasterVolumeLevelScalar(&self) -> Result<f32> {
         alive(self.0)?;
-        Ok(world(|w| w.whole))
+        Ok(world(|w| if self.1 { w.talk.0 } else { w.whole }))
     }
     fn SetChannelVolumeLevel(&self, _: u32, _: f32, _: *const GUID) -> Result<()> {
         no()
@@ -298,12 +308,16 @@ impl IAudioEndpointVolume_Impl for Loud_Impl {
     fn GetChannelVolumeLevelScalar(&self, _: u32) -> Result<f32> {
         no()
     }
-    fn SetMute(&self, _: BOOL, _: *const GUID) -> Result<()> {
-        no()
+    fn SetMute(&self, on: BOOL, _: *const GUID) -> Result<()> {
+        if !self.1 {
+            return no();
+        }
+        world(|w| w.talk.1 = on.as_bool());
+        Ok(())
     }
     fn GetMute(&self) -> Result<BOOL> {
         alive(self.0)?;
-        Ok(false.into())
+        Ok((self.1 && world(|w| w.talk.1)).into())
     }
     fn GetVolumeStepInfo(&self, _: *mut u32, _: *mut u32) -> Result<()> {
         no()
@@ -340,11 +354,12 @@ impl IPolicyConfig_Impl for Policy_Impl {
     unsafe fn set_default_endpoint(&self, id: PCWSTR, role: ERole) -> HRESULT {
         let id = unsafe { id.to_string() }.unwrap();
         world(|w| {
-            if w.refuses == Some(role) || !w.outputs.contains(&id.as_str()) {
+            let mic = w.mics.contains(&id.as_str());
+            if w.refuses == Some(role) || !mic && !w.outputs.contains(&id.as_str()) {
                 return E_FAIL;
             }
             if !w.lies {
-                w.chosen[role.0 as usize] = id;
+                (if mic { &mut w.mic } else { &mut w.chosen })[role.0 as usize] = id;
             }
             S_OK
         })
@@ -495,7 +510,7 @@ fn closed_it_sleeps_until_a_quiet_program_goes() {
     let wait = s.desk.wake.unwrap().duration_since(Instant::now()).as_secs();
     assert!((1795..=1801).contains(&wait), "{wait}");
     // When it's time, it looks without being asked, and then there's nothing to wait for.
-    s.desk.sound.begun -= Duration::from_secs(1900);
+    s.desk.sound.skipped += 1900;
     s.desk.wake = Some(Instant::now());
     s.desk.turn();
     assert_eq!(s.desk.wake, None);
@@ -605,4 +620,118 @@ fn a_program_is_found_in_the_name_of_its_session() {
     ] {
         assert_eq!(path_in(name), path, "{name}");
     }
+}
+
+#[test]
+fn a_program_on_two_outputs_at_once_is_turned_down_on_both() {
+    // Discord: a call on one and its dings on the other. What it left behind on a third keeps the volume it has there.
+    let (call, dings, old) = (plays("chat", "discord.exe"), plays("gaming", "discord.exe"), plays("speakers", "discord.exe"));
+    old.borrow_mut().state = AudioSessionStateInactive;
+    let other = plays("gaming", "game.exe");
+    let mut s = scene();
+    s.ask(Ask::Watch(true));
+    s.ask(Ask::Volume("discord.exe".into(), 20));
+    let volumes = || [&call, &dings, &old, &other].map(|p| mix::percent(p.borrow().volume));
+    assert_eq!(volumes(), [20, 20, 50, 50]);
+    // Muted is muted, wherever it's heard next.
+    s.ask(Ask::Mute("discord.exe".into(), true));
+    let muted = || [&call, &dings, &old, &other].map(|p| p.borrow().muted);
+    assert_eq!(muted(), [true, true, true, false]);
+    s.ask(Ask::Mute("discord.exe".into(), false));
+    assert_eq!(muted(), [false; 4]);
+}
+
+#[test]
+fn a_game_has_the_name_that_steam_gives_it() {
+    let folder = std::env::temp_dir().join(format!("mixer-steam-{}", std::process::id()));
+    let apps = folder.join("steamapps");
+    std::fs::create_dir_all(&apps).unwrap();
+    let write = |id: u32, dir: &str, name: &str| std::fs::write(apps.join(format!("appmanifest_{id}.acf")), format!("\"AppState\"\n{{\n\t\"appid\"\t\t\"{id}\"\n\t\"name\"\t\t\"{name}\"\n\t\"installdir\"\t\t\"{dir}\"\n}}\n")).unwrap();
+    write(1, "PUBG", "PUBG: BATTLEGROUNDS");
+    write(2, "Black Ops", "Black Ops™ - Multiplayer");
+    write(3, "Black Ops", "Black Ops™");
+    let game = |rest: &str| program_name(&format!("{}\\steamapps\\common\\{rest}", folder.display()));
+    assert_eq!(game(r"pubg\TslGame\Binaries\Win64\TslGame.exe"), "PUBG: BATTLEGROUNDS");
+    assert_eq!(game(r"Black Ops\bo.exe"), "Black Ops");
+    // Steam doesn't know it, so it's the file.
+    assert_eq!(game(r"Other\other.exe"), "other");
+    assert_eq!(game("loose.exe"), "loose");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_microphone_is_for_everything_and_leaves_the_output_alone() {
+    world(|w| (w.mics, w.mic) = (vec!["desk", "boom"], ["desk", "desk", "boom"].map(Into::into)));
+    let mut s = scene();
+    assert_eq!(s.shown.lock().unwrap().mic.as_deref(), Some("desk"));
+    s.ask(Ask::Input("boom".into()));
+    assert_eq!(world(|w| (w.mic.clone(), w.chosen[0].clone())), (["boom"; 3].map(String::from), "gaming".to_owned()));
+    assert_eq!(s.shown.lock().unwrap().mic.as_deref(), Some("boom"));
+    // Refused halfway, all of it goes back.
+    world(|w| w.refuses = Some(eCommunications));
+    s.ask(Ask::Input("desk".into()));
+    assert_eq!(world(|w| w.mic.clone()), ["boom"; 3]);
+    let shown = s.shown.lock().unwrap();
+    assert!(shown.refused && shown.mic.as_deref() == Some("boom"));
+}
+
+#[test]
+fn the_microphone_is_muted_and_turned_down_and_listened_to_once() {
+    world(|w| (w.mics, w.mic, w.talk) = (vec!["desk", "boom"], ["desk"; 3].map(Into::into), (0.9, false, 0)));
+    let mut s = scene();
+    let talk = |s: &Scene| s.shown.lock().unwrap().talk;
+    assert_eq!((talk(&s).volume, talk(&s).muted), (90, false));
+    s.ask(Ask::TalkMute(true));
+    s.ask(Ask::TalkVolume(40));
+    assert_eq!((world(|w| w.talk), talk(&s).volume, talk(&s).muted), ((0.4, true, 1), 40, true));
+    // Another one, and none at all: the last one isn't listened to any more.
+    s.ask(Ask::Input("boom".into()));
+    s.ask(Ask::Look);
+    assert_eq!(world(|w| w.talk.2), 1);
+    world(|w| (w.mics, w.mic) = Default::default());
+    s.ask(Ask::Look);
+    assert_eq!((world(|w| w.talk.2), talk(&s)), (0, Whole::default()));
+    s.ask(Ask::TalkMute(true));
+}
+
+#[test]
+fn calls_stay_where_they_are_if_they_are_told_to() {
+    let mut s = scene();
+    s.ask(Ask::Rules(Rules { calls_along: false, ..Default::default() }));
+    s.ask(Ask::Output("speakers".into()));
+    assert_eq!(world(|w| w.chosen.clone()), ["speakers", "speakers", "chat"]);
+    // Nothing was learned from that, so later they still go along.
+    s.ask(Ask::Rules(Rules::default()));
+    assert!(s.desk.sound.calls.is_empty());
+}
+
+#[test]
+fn a_quiet_program_goes_when_the_settings_say() {
+    let (quiet, _other) = (plays("gaming", "game.exe"), plays("gaming", "music.exe"));
+    let mut s = scene();
+    quiet.borrow_mut().state = AudioSessionStateInactive;
+    s.ask(Ask::Look);
+    s.desk.sound.skipped += 90;
+    s.ask(Ask::Look);
+    let many = |s: &Scene| s.shown.lock().unwrap().apps.len();
+    assert_eq!(many(&s), 2);
+    s.ask(Ask::Rules(Rules { stays: 60, ..Default::default() }));
+    assert_eq!(many(&s), 1);
+}
+
+#[test]
+fn the_small_sounds_are_whole_and_soft_at_both_ends() {
+    use crate::chime::Chime::*;
+    for chime in [Swap, Mute, Unmute, Level] {
+        let file = chime.wave(0.4);
+        let long = u32::from_le_bytes(file[40..44].try_into().unwrap()) as usize;
+        assert_eq!((&file[..4], &file[36..40], file.len()), (&b"RIFF"[..], &b"data"[..], 44 + long));
+        let dots: Vec<i16> = file[44..].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+        let peak = dots.iter().map(|d| d.unsigned_abs()).max().unwrap();
+        assert!((2000..9000).contains(&peak), "{chime:?} {peak}");
+        assert!(dots[0] == 0 && dots.last().unwrap().abs() < 30);
+        // Nothing jumps, which would be heard as a click.
+        assert!(dots.windows(2).all(|d| (i32::from(d[0]) - i32::from(d[1])).abs() < 1500), "{chime:?}");
+    }
+    assert!(is_this(&std::env::current_exe().unwrap().to_string_lossy().to_uppercase()));
 }
