@@ -1,0 +1,608 @@
+//! With a made-up Windows, so nothing here touches the sound of the PC it runs on.
+
+use super::*;
+use std::{cell::RefCell, rc::Rc};
+use windows::Win32::{
+    Foundation::{E_FAIL, E_NOTIMPL, S_FALSE, S_OK},
+    System::Com::StructuredStorage::PROPVARIANT,
+    UI::Shell::PropertiesSystem::IPropertyStore,
+};
+use windows_core::Ref;
+
+struct Program {
+    output: &'static str,
+    name: &'static str,
+    state: AudioSessionState,
+    /// Begins to play at the moment that somebody starts to listen.
+    eager: bool,
+    volume: f32,
+    muted: bool,
+    peak: f32,
+    ears: usize,
+}
+
+#[derive(Default)]
+struct World {
+    outputs: Vec<&'static str>,
+    /// For everything, for media and for calls.
+    chosen: [String; 3],
+    programs: Vec<Rc<RefCell<Program>>>,
+    /// Goes up when Windows' sound is started again. Whatever was made before that is dead.
+    age: u32,
+    off: bool,
+    whole: f32,
+    /// Won't change the output for this one.
+    refuses: Option<ERole>,
+    /// Says yes, and does nothing.
+    lies: bool,
+    /// How often everything was gone over.
+    looks: usize,
+    /// Something that happens in the middle of a look.
+    meanwhile: Option<Box<dyn FnOnce()>>,
+}
+
+thread_local!(static WORLD: RefCell<World> = RefCell::default());
+
+fn world<T>(with: impl FnOnce(&mut World) -> T) -> T {
+    WORLD.with_borrow_mut(with)
+}
+
+fn given(text: &str) -> PWSTR {
+    let text = wide(text);
+    unsafe {
+        let to = CoTaskMemAlloc(text.len() * 2).cast::<u16>();
+        std::ptr::copy_nonoverlapping(text.as_ptr(), to, text.len());
+        PWSTR(to)
+    }
+}
+
+fn no<T>() -> Result<T> {
+    Err(E_NOTIMPL.into())
+}
+
+#[implement(IMMDeviceEnumerator)]
+struct Devices;
+
+impl IMMDeviceEnumerator_Impl for Devices_Impl {
+    fn EnumAudioEndpoints(&self, _: EDataFlow, _: DEVICE_STATE) -> Result<IMMDeviceCollection> {
+        world(|w| w.looks += 1);
+        if let Some(meanwhile) = world(|w| w.meanwhile.take()) {
+            meanwhile();
+        }
+        Ok(All(world(|w| w.outputs.clone())).into())
+    }
+    fn GetDefaultAudioEndpoint(&self, _: EDataFlow, role: ERole) -> Result<IMMDevice> {
+        let id = world(|w| w.chosen[role.0 as usize].clone());
+        if id.is_empty() { Err(E_FAIL.into()) } else { Ok(Device(id).into()) }
+    }
+    fn GetDevice(&self, _: &PCWSTR) -> Result<IMMDevice> {
+        no()
+    }
+    fn RegisterEndpointNotificationCallback(&self, _: Ref<IMMNotificationClient>) -> Result<()> {
+        Ok(())
+    }
+    fn UnregisterEndpointNotificationCallback(&self, _: Ref<IMMNotificationClient>) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[implement(IMMDeviceCollection)]
+struct All(Vec<&'static str>);
+
+impl IMMDeviceCollection_Impl for All_Impl {
+    fn GetCount(&self) -> Result<u32> {
+        Ok(self.0.len() as u32)
+    }
+    fn Item(&self, at: u32) -> Result<IMMDevice> {
+        Ok(Device(self.0[at as usize].into()).into())
+    }
+}
+
+#[implement(IMMDevice)]
+struct Device(String);
+
+impl IMMDevice_Impl for Device_Impl {
+    fn Activate(&self, what: *const GUID, _: CLSCTX, _: *const PROPVARIANT, to: *mut *mut core::ffi::c_void) -> Result<()> {
+        let (age, off) = world(|w| (w.age, w.off));
+        if off {
+            return Err(E_FAIL.into());
+        }
+        let made: IUnknown = if unsafe { *what } == IAudioEndpointVolume::IID { IAudioEndpointVolume::from(Loud(age)).into() } else { IAudioSessionManager2::from(Manager(self.0.clone(), age)).into() };
+        unsafe { made.query(what, to).ok() }
+    }
+    fn OpenPropertyStore(&self, _: STGM) -> Result<IPropertyStore> {
+        no()
+    }
+    fn GetId(&self) -> Result<PWSTR> {
+        Ok(given(&self.0))
+    }
+    fn GetState(&self) -> Result<DEVICE_STATE> {
+        Ok(DEVICE_STATE_ACTIVE)
+    }
+}
+
+fn alive(age: u32) -> Result<()> {
+    if world(|w| w.age == age && !w.off) { Ok(()) } else { Err(E_FAIL.into()) }
+}
+
+#[implement(IAudioSessionManager2)]
+struct Manager(String, u32);
+
+impl IAudioSessionManager_Impl for Manager_Impl {
+    fn GetAudioSessionControl(&self, _: *const GUID, _: u32) -> Result<IAudioSessionControl> {
+        no()
+    }
+    fn GetSimpleAudioVolume(&self, _: *const GUID, _: u32) -> Result<ISimpleAudioVolume> {
+        no()
+    }
+}
+
+impl IAudioSessionManager2_Impl for Manager_Impl {
+    fn GetSessionEnumerator(&self) -> Result<IAudioSessionEnumerator> {
+        alive(self.1)?;
+        Ok(Programs(world(|w| w.programs.iter().filter(|p| p.borrow().output == self.0).cloned().collect())).into())
+    }
+    fn RegisterSessionNotification(&self, _: Ref<IAudioSessionNotification>) -> Result<()> {
+        alive(self.1)
+    }
+    fn UnregisterSessionNotification(&self, _: Ref<IAudioSessionNotification>) -> Result<()> {
+        Ok(())
+    }
+    fn RegisterDuckNotification(&self, _: &PCWSTR, _: Ref<IAudioVolumeDuckNotification>) -> Result<()> {
+        no()
+    }
+    fn UnregisterDuckNotification(&self, _: Ref<IAudioVolumeDuckNotification>) -> Result<()> {
+        no()
+    }
+}
+
+#[implement(IAudioSessionEnumerator)]
+struct Programs(Vec<Rc<RefCell<Program>>>);
+
+impl IAudioSessionEnumerator_Impl for Programs_Impl {
+    fn GetCount(&self) -> Result<i32> {
+        Ok(self.0.len() as i32)
+    }
+    fn GetSession(&self, at: i32) -> Result<IAudioSessionControl> {
+        IAudioSessionControl2::from(Control(self.0[at as usize].clone())).cast()
+    }
+}
+
+#[implement(IAudioSessionControl2, ISimpleAudioVolume, IAudioMeterInformation)]
+struct Control(Rc<RefCell<Program>>);
+
+impl IAudioSessionControl_Impl for Control_Impl {
+    fn GetState(&self) -> Result<AudioSessionState> {
+        Ok(self.0.borrow().state)
+    }
+    fn GetDisplayName(&self) -> Result<PWSTR> {
+        no()
+    }
+    fn SetDisplayName(&self, _: &PCWSTR, _: *const GUID) -> Result<()> {
+        no()
+    }
+    fn GetIconPath(&self) -> Result<PWSTR> {
+        no()
+    }
+    fn SetIconPath(&self, _: &PCWSTR, _: *const GUID) -> Result<()> {
+        no()
+    }
+    fn GetGroupingParam(&self) -> Result<GUID> {
+        no()
+    }
+    fn SetGroupingParam(&self, _: *const GUID, _: *const GUID) -> Result<()> {
+        no()
+    }
+    fn RegisterAudioSessionNotification(&self, _: Ref<IAudioSessionEvents>) -> Result<()> {
+        let mut program = self.0.borrow_mut();
+        program.ears += 1;
+        if program.eager {
+            program.state = AudioSessionStateActive;
+        }
+        Ok(())
+    }
+    fn UnregisterAudioSessionNotification(&self, _: Ref<IAudioSessionEvents>) -> Result<()> {
+        self.0.borrow_mut().ears -= 1;
+        Ok(())
+    }
+}
+
+impl IAudioSessionControl2_Impl for Control_Impl {
+    fn GetSessionIdentifier(&self) -> Result<PWSTR> {
+        no()
+    }
+    fn GetSessionInstanceIdentifier(&self) -> Result<PWSTR> {
+        let program = self.0.borrow();
+        Ok(given(&format!(r"{{{}}}|\Device\Nowhere\{}%b{{0}}|1%b7", program.output, program.name)))
+    }
+    fn GetProcessId(&self) -> Result<u32> {
+        no()
+    }
+    fn IsSystemSoundsSession(&self) -> HRESULT {
+        S_FALSE
+    }
+    fn SetDuckingPreference(&self, _: BOOL) -> Result<()> {
+        no()
+    }
+}
+
+impl ISimpleAudioVolume_Impl for Control_Impl {
+    fn SetMasterVolume(&self, to: f32, _: *const GUID) -> Result<()> {
+        self.0.borrow_mut().volume = to;
+        Ok(())
+    }
+    fn GetMasterVolume(&self) -> Result<f32> {
+        Ok(self.0.borrow().volume)
+    }
+    fn SetMute(&self, on: BOOL, _: *const GUID) -> Result<()> {
+        self.0.borrow_mut().muted = on.as_bool();
+        Ok(())
+    }
+    fn GetMute(&self) -> Result<BOOL> {
+        Ok(self.0.borrow().muted.into())
+    }
+}
+
+impl IAudioMeterInformation_Impl for Control_Impl {
+    fn GetPeakValue(&self) -> Result<f32> {
+        Ok(self.0.borrow().peak)
+    }
+    fn GetMeteringChannelCount(&self) -> Result<u32> {
+        no()
+    }
+    fn GetChannelsPeakValues(&self, _: u32, _: *mut f32) -> Result<()> {
+        no()
+    }
+    fn QueryHardwareSupport(&self) -> Result<u32> {
+        no()
+    }
+}
+
+#[implement(IAudioEndpointVolume)]
+struct Loud(u32);
+
+impl IAudioEndpointVolume_Impl for Loud_Impl {
+    fn RegisterControlChangeNotify(&self, _: Ref<IAudioEndpointVolumeCallback>) -> Result<()> {
+        no()
+    }
+    fn UnregisterControlChangeNotify(&self, _: Ref<IAudioEndpointVolumeCallback>) -> Result<()> {
+        no()
+    }
+    fn GetChannelCount(&self) -> Result<u32> {
+        no()
+    }
+    fn SetMasterVolumeLevel(&self, _: f32, _: *const GUID) -> Result<()> {
+        no()
+    }
+    fn SetMasterVolumeLevelScalar(&self, to: f32, _: *const GUID) -> Result<()> {
+        alive(self.0)?;
+        world(|w| w.whole = to);
+        Ok(())
+    }
+    fn GetMasterVolumeLevel(&self) -> Result<f32> {
+        no()
+    }
+    fn GetMasterVolumeLevelScalar(&self) -> Result<f32> {
+        alive(self.0)?;
+        Ok(world(|w| w.whole))
+    }
+    fn SetChannelVolumeLevel(&self, _: u32, _: f32, _: *const GUID) -> Result<()> {
+        no()
+    }
+    fn SetChannelVolumeLevelScalar(&self, _: u32, _: f32, _: *const GUID) -> Result<()> {
+        no()
+    }
+    fn GetChannelVolumeLevel(&self, _: u32) -> Result<f32> {
+        no()
+    }
+    fn GetChannelVolumeLevelScalar(&self, _: u32) -> Result<f32> {
+        no()
+    }
+    fn SetMute(&self, _: BOOL, _: *const GUID) -> Result<()> {
+        no()
+    }
+    fn GetMute(&self) -> Result<BOOL> {
+        alive(self.0)?;
+        Ok(false.into())
+    }
+    fn GetVolumeStepInfo(&self, _: *mut u32, _: *mut u32) -> Result<()> {
+        no()
+    }
+    fn VolumeStepUp(&self, _: *const GUID) -> Result<()> {
+        no()
+    }
+    fn VolumeStepDown(&self, _: *const GUID) -> Result<()> {
+        no()
+    }
+    fn QueryHardwareSupport(&self) -> Result<u32> {
+        no()
+    }
+    fn GetVolumeRange(&self, _: *mut f32, _: *mut f32, _: *mut f32) -> Result<()> {
+        no()
+    }
+}
+
+#[implement(IPolicyConfig)]
+struct Policy;
+
+#[rustfmt::skip]
+impl IPolicyConfig_Impl for Policy_Impl {
+    unsafe fn a(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn b(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn c(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn d(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn e(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn f(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn g(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn h(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn i(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn j(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn set_default_endpoint(&self, id: PCWSTR, role: ERole) -> HRESULT {
+        let id = unsafe { id.to_string() }.unwrap();
+        world(|w| {
+            if w.refuses == Some(role) || !w.outputs.contains(&id.as_str()) {
+                return E_FAIL;
+            }
+            if !w.lies {
+                w.chosen[role.0 as usize] = id;
+            }
+            S_OK
+        })
+    }
+}
+
+fn plays(output: &'static str, name: &'static str) -> Rc<RefCell<Program>> {
+    let program = Rc::new(RefCell::new(Program { output, name, state: AudioSessionStateActive, eager: false, volume: 0.5, muted: false, peak: 0.0, ears: 0 }));
+    world(|w| w.programs.push(program.clone()));
+    program
+}
+
+type Changed = Box<dyn Fn(&BTreeMap<String, String>)>;
+
+struct Scene {
+    desk: Desk<Changed>,
+    ask: mpsc::Sender<Ask>,
+    shown: Arc<Mutex<State>>,
+    /// What the icon would show, and how often anything was heard.
+    heard: Rc<RefCell<(Option<String>, usize)>>,
+}
+
+/// Gaming and chat, a headset and speakers, with gaming chosen and calls on chat.
+fn sound() -> (Sound, mpsc::Sender<Ask>, mpsc::Receiver<Ask>) {
+    world(|w| (w.outputs, w.chosen, w.whole) = (vec!["gaming", "chat", "headset", "speakers"], ["gaming", "gaming", "chat"].map(Into::into), 0.7));
+    let (ask, asked) = mpsc::channel();
+    (Sound::on(Devices.into(), ask.clone(), BTreeMap::new(), || Ok(Policy.into())), ask, asked)
+}
+
+fn scene() -> Scene {
+    let (sound, ask, asked) = sound();
+    let (shown, heard) = (Arc::new(Mutex::new(State::default())), Rc::new(RefCell::new((None, 0))));
+    let changed: Changed = {
+        let (shown, heard) = (shown.clone(), heard.clone());
+        Box::new(move |_| {
+            let mut heard = heard.borrow_mut();
+            *heard = (shown.lock().unwrap().current.clone(), heard.1 + 1);
+        })
+    };
+    Scene { desk: Desk::new(sound, asked, shown.clone(), false, changed), ask, shown, heard }
+}
+
+impl Scene {
+    fn ask(&mut self, ask: Ask) {
+        self.ask.send(ask).unwrap();
+        self.desk.turn();
+    }
+
+    fn volume(&self) -> u8 {
+        self.shown.lock().unwrap().apps[0].volume
+    }
+}
+
+#[test]
+fn the_icon_hears_of_a_switch_that_the_popup_already_showed() {
+    let mut s = scene();
+    // As the popup and the click with the wheel do. Nothing else differs between these two outputs.
+    s.shown.lock().unwrap().current = Some("speakers".into());
+    s.ask(Ask::Output("speakers".into()));
+    assert_eq!(s.heard.borrow().0.as_deref(), Some("speakers"));
+    // And nothing is said twice.
+    let times = s.heard.borrow().1;
+    s.ask(Ask::Look);
+    assert_eq!(s.heard.borrow().1, times);
+}
+
+#[test]
+fn a_slider_stays_where_it_was_put_during_a_look() {
+    let program = plays("gaming", "game.exe");
+    let mut s = scene();
+    let (ask, shown) = (s.ask.clone(), s.shown.clone());
+    world(|w| {
+        w.meanwhile = Some(Box::new(move || {
+            shown.lock().unwrap().apps[0].volume = 80;
+            ask.send(Ask::Volume("game.exe".into(), 80)).unwrap();
+        }));
+    });
+    s.ask(Ask::Look);
+    assert_eq!(s.volume(), 80);
+    s.desk.turn();
+    assert_eq!((s.volume(), program.borrow().volume), (80, 0.8));
+    // Also if the look put it back just before it was asked for.
+    s.shown.lock().unwrap().apps[0].volume = 50;
+    s.ask(Ask::Volume("game.exe".into(), 30));
+    assert_eq!(s.volume(), 30);
+}
+
+#[test]
+fn a_program_that_begins_while_it_is_first_looked_at_is_playing() {
+    let program = plays("gaming", "game.exe");
+    (program.borrow_mut().state, program.borrow_mut().eager) = (AudioSessionStateInactive, true);
+    assert!(scene().shown.lock().unwrap().apps[0].playing);
+}
+
+#[test]
+fn a_program_that_stopped_and_began_again_is_listened_to_anew() {
+    let old = plays("gaming", "game.exe");
+    let mut s = scene();
+    old.borrow_mut().state = AudioSessionStateExpired;
+    let new = plays("gaming", "game.exe");
+    s.ask(Ask::Look);
+    s.ask(Ask::Volume("game.exe".into(), 20));
+    assert_eq!((old.borrow().volume, new.borrow().volume), (0.5, 0.2));
+    // Nothing is still held on to.
+    assert_eq!((old.borrow().ears, new.borrow().ears), (0, 1));
+    drop(s);
+    assert_eq!(new.borrow().ears, 0);
+}
+
+#[test]
+fn it_goes_on_after_windows_sound_was_started_again() {
+    plays("gaming", "game.exe");
+    let mut s = scene();
+    assert_eq!(s.desk.wake, None);
+    world(|w| w.off = true);
+    s.ask(Ask::Look);
+    // Nothing would say when it's back, so it's tried again, but not for ever.
+    assert!(s.shown.lock().unwrap().apps.is_empty() && s.desk.wake.is_some());
+    for _ in 0..10 {
+        s.desk.look();
+    }
+    assert_eq!(s.desk.wake, None);
+    world(|w| (w.off, w.age) = (false, 1));
+    s.ask(Ask::Look);
+    assert_eq!((s.volume(), s.shown.lock().unwrap().whole.volume, s.desk.tries), (50, 70, 0));
+    // Back again before anybody looked: everything is there, but what was held on to is dead.
+    world(|w| w.age = 2);
+    s.ask(Ask::Look);
+    assert_eq!((s.volume(), s.shown.lock().unwrap().whole.volume, s.desk.wake), (50, 70, None));
+}
+
+#[test]
+fn without_any_output_there_is_still_an_icon() {
+    let (sound, _ask, asked) = sound();
+    world(|w| *w = World::default());
+    let heard = Rc::new(RefCell::new(0));
+    let desk = Desk::new(sound, asked, Arc::default(), false, |_: &BTreeMap<String, String>| *heard.borrow_mut() += 1);
+    assert_eq!((*heard.borrow(), desk.told == State::default()), (1, true));
+}
+
+#[test]
+fn closed_it_sleeps_until_a_quiet_program_goes() {
+    let program = plays("gaming", "game.exe");
+    let mut s = scene();
+    assert_eq!(s.desk.wake, None);
+    program.borrow_mut().state = AudioSessionStateInactive;
+    s.ask(Ask::Look);
+    let wait = s.desk.wake.unwrap().duration_since(Instant::now()).as_secs();
+    assert!((1795..=1801).contains(&wait), "{wait}");
+    // When it's time, it looks without being asked, and then there's nothing to wait for.
+    s.desk.sound.begun -= Duration::from_secs(1900);
+    s.desk.wake = Some(Instant::now());
+    s.desk.turn();
+    assert_eq!(s.desk.wake, None);
+}
+
+#[test]
+fn a_bunch_of_changes_is_looked_at_once() {
+    let mut s = scene();
+    let before = world(|w| w.looks);
+    let ask = s.ask.clone();
+    let fades = std::thread::spawn(move || {
+        for _ in 0..20 {
+            ask.send(Ask::Look).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    while !fades.is_finished() {
+        s.ask(Ask::Look);
+    }
+    // One for every 30 ms, even if this PC is busy.
+    let looks = world(|w| w.looks) - before;
+    assert!(looks < 10, "{looks}");
+}
+
+#[test]
+fn how_loud_things_are_leaves_the_sliders_alone() {
+    let program = plays("gaming", "game.exe");
+    let mut s = scene();
+    s.ask(Ask::Watch(true));
+    program.borrow_mut().peak = 0.4;
+    // Just moved, and not asked for yet.
+    s.shown.lock().unwrap().apps[0].volume = 90;
+    s.desk.turn();
+    assert_eq!((s.volume(), s.shown.lock().unwrap().apps[0].peak), (90, 0.4));
+    // The keys on a keyboard change the volume of everything, and nothing says so.
+    world(|w| w.whole = 0.3);
+    s.desk.turn();
+    assert_eq!(s.shown.lock().unwrap().whole.volume, 30);
+    // With nothing new, nothing is drawn.
+    let times = s.heard.borrow().1;
+    s.desk.turn();
+    assert_eq!(s.heard.borrow().1, times);
+}
+
+#[test]
+fn calls_go_back_to_where_they_were_also_after_that_was_unplugged() {
+    let (mut sound, ..) = sound();
+    let chosen = || world(|w| w.chosen.clone());
+    sound.look();
+    assert!(sound.choose("headset"));
+    assert_eq!(chosen(), ["headset"; 3]);
+    assert!(sound.choose("gaming"));
+    assert_eq!(chosen(), ["gaming", "gaming", "chat"]);
+    // Without chat there's only gaming, but that isn't what anybody chose.
+    sound.choose("headset");
+    world(|w| w.outputs.retain(|id| *id != "chat"));
+    sound.look();
+    sound.choose("gaming");
+    assert_eq!(chosen(), ["gaming"; 3]);
+    sound.choose("headset");
+    world(|w| w.outputs.push("chat"));
+    sound.look();
+    sound.choose("gaming");
+    assert_eq!(chosen(), ["gaming", "gaming", "chat"]);
+    // This time somebody did.
+    world(|w| w.chosen[2] = "gaming".into());
+    sound.choose("headset");
+    sound.choose("gaming");
+    assert_eq!(chosen(), ["gaming"; 3]);
+}
+
+#[test]
+fn a_switch_that_fails_halfway_leaves_everything_as_it_was() {
+    let (mut sound, ..) = sound();
+    sound.look();
+    for refuses in [eConsole, eMultimedia] {
+        world(|w| w.refuses = Some(refuses));
+        assert!(!sound.choose("speakers"));
+        assert_eq!(world(|w| w.chosen.clone()), ["gaming", "gaming", "chat"]);
+        assert!(sound.calls.is_empty());
+    }
+    world(|w| (w.refuses, w.lies) = (None, true));
+    assert!(!sound.choose("speakers") && sound.calls.is_empty());
+    assert!(!sound.choose("not there"));
+}
+
+#[test]
+fn a_refused_click_with_the_wheel_is_said_when_the_popup_opens() {
+    let mut s = scene();
+    let refused = |s: &Scene| s.shown.lock().unwrap().refused;
+    world(|w| w.refuses = Some(eConsole));
+    s.ask(Ask::Output("speakers".into()));
+    s.ask(Ask::Watch(true));
+    assert!(refused(&s));
+    s.ask(Ask::Watch(false));
+    assert!(!refused(&s));
+}
+
+#[test]
+fn a_program_is_found_in_the_name_of_its_session() {
+    for (name, path) in [
+        (r"{0.0}.{1}|\Device\HarddiskVolume3\Steam\steam.exe%b{0000}|1%b16756", Some(r"\Device\HarddiskVolume3\Steam\steam.exe")),
+        (r"{0.0}.{1}|\Device\HarddiskVolume3\100%bass\player.exe%b{0000}|1%b1", Some(r"\Device\HarddiskVolume3\100%bass\player.exe")),
+        ("{0.0}.{1}|#%b{85EB06AC}|1%b#", None),
+        ("{0.0}.{1}|Some.App_8wekyb3d8bbwe!App%b{0000}|1%b1", None),
+        ("", None),
+    ] {
+        assert_eq!(path_in(name), path, "{name}");
+    }
+}
