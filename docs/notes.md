@@ -77,3 +77,5 @@ If the gnu toolchain finds no matching linker, LLVM-MinGW works when it's told o
 `cargo run --example make_icon` draws the icon again.
 
 Font: Inter (SIL Open Font License, see `popup/FONT-LICENSE.txt`).
+
+In the moving picture on the page, the app's own code drew its windows, with made-up content. The desktop, pointer and captions were drawn around them, and some waits are shorter than in real life. It isn't a recording of a screen.
