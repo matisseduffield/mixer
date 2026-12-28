@@ -118,6 +118,13 @@ impl Prefs {
             one.drawn = self.drawn.get(&one.id).copied();
             one.hidden = self.away.contains(&one.id);
         }
+        for place in state.apps.iter_mut().filter_map(|app| app.elsewhere.as_mut()) {
+            let mut same = state.outputs.iter().filter(|o| o.name == *place);
+            // Of two that are alike, nobody knows which it is.
+            if let (Some(Output { called: Some(called), .. }), None) = (same.next(), same.next()) {
+                *place = called.clone();
+            }
+        }
         state.every = self.every;
     }
 }
@@ -159,7 +166,9 @@ impl Kept {
             // What's unplugged keeps its place.
             if now.is_none() || here.is_some() && !self.picked[side] {
                 let taken = self.switch[1 - side].as_ref().and_then(|half| half.find(outputs)).map(|o| o.id.clone());
-                let least = here.map_or(0, |o| fits(state, side, o));
+                // Until Sonar says where it goes, nobody knows how well it fits. It may only not have started yet.
+                let asked = here.is_some_and(|o| o.sonar() == Some("Gaming") && o.behind.is_none());
+                let least = if asked { u8::MAX } else { here.map_or(0, |o| fits(state, side, o)) };
                 let free = outputs.iter().rev().filter(|o| !o.off && Some(&o.id) != taken.as_ref());
                 if let Some(best) = free.filter(|o| fits(state, side, o) > least).max_by_key(|o| fits(state, side, o)) {
                     self.switch[side] = Some(Half::of(best));

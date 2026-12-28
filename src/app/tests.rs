@@ -239,6 +239,35 @@ fn a_double_click_swaps_the_two_favourites() {
 }
 
 #[test]
+fn swapping_never_waits_with_what_the_sound_thread_needs() {
+    let mut s = Screen::with(THREE);
+    let (state, kept) = (s.app.reader.state.clone(), s.app.reader.kept.clone());
+    let (ready, go) = mpsc::channel();
+    // As `reader::follow` does: first what's kept, and with that in hand how things are.
+    let follows = std::thread::spawn(move || {
+        let _kept = kept.lock().unwrap();
+        ready.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        state.try_lock().is_ok()
+    });
+    go.recv().unwrap();
+    s.app.other_side();
+    assert!(follows.join().unwrap(), "each waits for the other for ever");
+    assert_eq!(s.asks(), [Ask::Output("b".into())]);
+}
+
+#[test]
+fn what_is_kept_out_is_not_there_right_after_a_start_either() {
+    let s = Screen::with(THREE);
+    let state = s.app.reader.state.lock().unwrap().clone();
+    let (reader, _asked) = Reader::still(s.app.reader.file.clone(), state);
+    reader.kept.lock().unwrap().prefs.hidden.insert("spotify.exe".into(), ("Spotify".into(), String::new()));
+    // Started by hand it's open at once, and nothing takes the rows anew.
+    let app = App::with(s.app.window, reader, mpsc::channel().1);
+    assert_eq!(app.rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["Discord", "Steam"]);
+}
+
+#[test]
 fn a_double_click_on_the_icon_swaps_and_shows_it() {
     let mut s = Screen::with(THREE);
     s.tell.send(Event::Opened { menu: false }).unwrap();
@@ -523,6 +552,9 @@ fn more_outputs_than_fit_scroll() {
         assert!(s.size().y - 2.0 * ROOM <= free as f32, "it's {} high", s.size().y);
         assert_eq!(s.app.choices(&s.app.state(), false), rows);
         assert!(s.words().contains(&"Output 0") && !s.words().contains(&"Output 19"));
+        // The bar that says there's more has to be inside of what's drawn there.
+        let bar = |shape: &Shape| if let Shape::Rect(bar) = shape && (bar.rect.width() - 3.0).abs() < 0.01 { Some(bar.rect) } else { None };
+        assert!(s.paper.shapes.iter().any(|one| bar(&one.shape).is_some_and(|bar| one.clip_rect.contains_rect(bar))), "nothing says that there's more");
         s.frame(vec![E::PointerMoved(choice_at(1)), wheel(-30.0)]);
         s.wait(0.5);
         assert!(s.words().contains(&"Output 19") && !s.words().contains(&"Output 0"));

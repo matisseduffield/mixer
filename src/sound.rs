@@ -38,8 +38,8 @@ pub enum Ask {
     Rules(Rules),
     /// Windows said that something changed.
     Look,
-    /// Sonar said where it sends things.
-    Sonar(Routes),
+    /// Sonar said where it sends things, or didn't answer.
+    Sonar(Option<Routes>),
 }
 
 /// What the settings say about how things are done.
@@ -324,7 +324,7 @@ struct Sound {
 
 /// It may take a moment, and nothing waits for it.
 fn ask_sonar(tell: mpsc::Sender<Ask>) {
-    std::thread::spawn(move || sonar::ask().map(|routes| tell.send(Ask::Sonar(routes))));
+    std::thread::spawn(move || tell.send(Ask::Sonar(sonar::ask())));
 }
 
 impl Sound {
@@ -597,8 +597,11 @@ impl Sound {
                 // Said until the popup closes, so that it's also there after a click with the wheel, when nothing was open to say it.
                 Ask::Watch(false) => return !std::mem::take(&mut self.refused),
                 Ask::Input(id) => self.refused = !self.choose_mic(id),
-                Ask::Sonar(routes) if self.routes == *routes => return true,
-                Ask::Sonar(routes) => self.routes = routes.clone(),
+                Ask::Sonar(routes) => {
+                    // Without an answer nobody knows any more: it was closed, or it's streaming.
+                    let routes = routes.clone().unwrap_or_default();
+                    return std::mem::replace(&mut self.routes, routes) == self.routes;
+                }
                 // Sonar may have been set to something else since.
                 Ask::Watch(true) if self.places.values().any(|place| place.output.sonar().is_some()) => (self.ask_sonar)(self.ear.clone()),
                 Ask::Watch(true) | Ask::Look => {}
@@ -719,9 +722,11 @@ impl<F: Fn(&BTreeMap<String, String>)> Desk<F> {
             self.look();
         } else {
             // Windows doesn't tell about our own changes. If a look came in between, it put back what there was before.
+            // The popup may have gone on since, and mustn't go back to what it asked for first.
+            self.waiting.extend(self.asked.try_iter());
             let mut shown = self.shown.lock().unwrap();
             let before = shown.clone();
-            asks.iter().for_each(|ask| expect(&mut shown, ask));
+            asks.iter().chain(&self.waiting).for_each(|ask| expect(&mut shown, ask));
             let differs = *shown != before;
             drop(shown);
             if differs {
@@ -767,6 +772,7 @@ impl<F: Fn(&BTreeMap<String, String>)> Desk<F> {
         if !self.sound.peaks(&mut self.told) {
             return;
         }
+        self.waiting.extend(self.asked.try_iter());
         {
             let mut shown = self.shown.lock().unwrap();
             for app in &mut shown.apps {
@@ -776,6 +782,8 @@ impl<F: Fn(&BTreeMap<String, String>)> Desk<F> {
             }
             if (self.told.whole, self.told.talk) != before {
                 (shown.whole, shown.talk) = (self.told.whole, self.told.talk);
+                // As in `look`: what was asked for since stays.
+                self.waiting.iter().for_each(|ask| expect(&mut shown, ask));
             }
         }
         (self.changed)(&self.sound.calls);

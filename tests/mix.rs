@@ -232,6 +232,24 @@ fn a_double_click_goes_to_sonar_if_that_plays_in_the_headset() {
 }
 
 #[test]
+fn sonar_keeps_its_side_until_it_says_where_it_goes() {
+    let (outputs, mics) = mix::made_up_devices();
+    let mut state = State { outputs, mics, ..Default::default() };
+    let mut kept = Kept::default();
+    kept.fill(&state);
+    let left = |kept: &Kept| kept.switch[0].as_ref().unwrap().id.clone();
+    assert_eq!(left(&kept), "sonar");
+    // After a start it's a moment before it answers, or longer if it starts later.
+    let said: Vec<_> = state.outputs.iter_mut().map(|o| o.behind.take()).collect();
+    assert!(!kept.fill(&state));
+    assert_eq!(left(&kept), "sonar");
+    // Once it says that it plays somewhere else, the headset itself is better.
+    state.outputs.iter_mut().zip(said).for_each(|(o, behind)| o.behind = behind.map(|_| "socket".into()));
+    assert!(kept.fill(&state));
+    assert_eq!(left(&kept), "headset");
+}
+
+#[test]
 fn sonar_is_only_asked_on_this_pc() {
     use mixer::sonar::{here, routes};
     assert_eq!(here("http://127.0.0.1:5123"), Some((false, 5123)));
@@ -276,6 +294,19 @@ fn what_is_hidden_and_renamed_is_so_everywhere() {
     let face = |id: &str| state.face(state.output(id).unwrap());
     assert_eq!((face("sonar").name.as_str(), face("sonar").kind, face("headset").kind), ("Cans", Kind::Earbuds, Kind::Earbuds));
     assert_eq!(state.known(false).len(), 4);
+    // Also behind the name of a program that plays there. Of two that are alike, nobody knows which it is.
+    let app = &apps(&[stream(r"C:\a\Game.exe", "headset", 1.0, true, None)], &state.outputs, Some("sonar"), (0, mix::STAYS), |_| "Game".into())[0];
+    assert_eq!(app.elsewhere.as_deref(), Some("Studio Wireless"));
+    prefs.called.insert("headset".into(), "Kitchen".into());
+    let place = |state: &mut State| {
+        state.apps = vec![app.clone()];
+        prefs.dress(state);
+        state.apps[0].elsewhere.clone().unwrap()
+    };
+    assert_eq!(place(&mut state), "Kitchen");
+    state.outputs.push(output("second", "Studio Wireless", Kind::Headset, false));
+    assert_eq!(place(&mut state), "Studio Wireless");
+    state.outputs.pop();
     prefs.every = true;
     prefs.dress(&mut state);
     assert_eq!(state.known(false).len(), 5);

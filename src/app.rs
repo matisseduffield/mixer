@@ -154,13 +154,12 @@ impl App {
 
     fn with(window: Window, reader: Reader, events: mpsc::Receiver<Event>) -> Self {
         let prefs = reader.prefs();
-        let rows = reader.state.lock().unwrap().apps.clone();
-        Self {
+        let mut app = Self {
             window,
             reader,
             events,
             page: Page::Main,
-            rows,
+            rows: Vec::new(),
             scroll: [0.0; 3],
             focus: None,
             free: i32::MAX,
@@ -182,7 +181,9 @@ impl App {
             size: Vec2::ZERO,
             #[cfg(test)]
             rung: Vec::new(),
-        }
+        };
+        app.take_rows();
+        app
     }
 
     fn watch(&mut self, on: bool) {
@@ -266,7 +267,9 @@ impl App {
     /// To the output on the other side of the switch, without opening anything.
     fn other_side(&mut self) {
         let to = {
-            let (state, kept) = (self.reader.state.lock().unwrap(), self.reader.kept.lock().unwrap());
+            // In the order that `reader::follow` has them. The other way round, each thread could wait for the other for ever.
+            let kept = self.reader.kept.lock().unwrap();
+            let state = self.reader.state.lock().unwrap();
             let sides = [0, 1].map(|side| kept.switch[side].as_ref().and_then(|half| half.find(&state.outputs)).map(|o| o.id.clone()));
             let side = usize::from(sides[0].is_some() && sides[0] == state.current);
             sides[side].clone()
@@ -562,7 +565,8 @@ impl App {
         let mut chosen = None;
         ui.scope(|ui| {
             ui.set_clip_rect(seen.shrink(1.0).intersect(ui.clip_rect()));
-            let scroll = self.roll(ui, 1, sheet, list, OPTION * choices.len() as f32, OPTION, list);
+            // Its bar goes between the rows and the edge of the card, as nothing is drawn beyond that.
+            let scroll = self.roll(ui, 1, seen.expand2(vec2(2.0, 0.0)), list, OPTION * choices.len() as f32, OPTION, list);
             ui.set_clip_rect(list.intersect(ui.clip_rect()));
             for (at, one) in choices.iter().enumerate() {
                 let rect = Rect::from_min_size(list.min + vec2(0.0, motion::near(ui.ctx(), at as f32 * OPTION - scroll)), vec2(list.width(), OPTION));

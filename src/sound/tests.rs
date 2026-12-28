@@ -44,12 +44,20 @@ struct World {
     looks: usize,
     /// Something that happens in the middle of a look.
     meanwhile: Option<Box<dyn FnOnce()>>,
+    /// The same while a volume is changed, or while it's asked how loud a program is.
+    busy: Option<Box<dyn FnOnce()>>,
 }
 
 thread_local!(static WORLD: RefCell<World> = RefCell::default());
 
 fn world<T>(with: impl FnOnce(&mut World) -> T) -> T {
     WORLD.with_borrow_mut(with)
+}
+
+fn busy() {
+    if let Some(happens) = world(|w| w.busy.take()) {
+        happens();
+    }
 }
 
 fn given(text: &str) -> PWSTR {
@@ -237,6 +245,7 @@ impl IAudioSessionControl2_Impl for Control_Impl {
 impl ISimpleAudioVolume_Impl for Control_Impl {
     fn SetMasterVolume(&self, to: f32, _: *const GUID) -> Result<()> {
         self.0.borrow_mut().volume = to;
+        busy();
         Ok(())
     }
     fn GetMasterVolume(&self) -> Result<f32> {
@@ -253,6 +262,7 @@ impl ISimpleAudioVolume_Impl for Control_Impl {
 
 impl IAudioMeterInformation_Impl for Control_Impl {
     fn GetPeakValue(&self) -> Result<f32> {
+        busy();
         Ok(self.0.borrow().peak)
     }
     fn GetMeteringChannelCount(&self) -> Result<u32> {
@@ -553,6 +563,49 @@ fn how_loud_things_are_leaves_the_sliders_alone() {
     let times = s.heard.borrow().1;
     s.desk.turn();
     assert_eq!(s.heard.borrow().1, times);
+}
+
+#[test]
+fn a_slider_that_went_on_meanwhile_does_not_jump_back() {
+    let program = plays("gaming", "game.exe");
+    let mut s = scene();
+    s.ask(Ask::Watch(true));
+    // The wheel turns once more while Windows is still busy with the turn before.
+    let turned = |s: &Scene, how: fn(&mut State), ask: Ask| {
+        let (shown, tell) = (s.shown.clone(), s.ask.clone());
+        world(|w| w.busy = Some(Box::new(move || {
+            how(&mut shown.lock().unwrap());
+            tell.send(ask).unwrap();
+        })));
+    };
+    turned(&s, |state| state.apps[0].volume = 54, Ask::Volume("game.exe".into(), 54));
+    s.ask(Ask::Volume("game.exe".into(), 52));
+    assert_eq!(s.volume(), 54);
+    s.desk.turn();
+    assert_eq!((s.volume(), mix::percent(program.borrow().volume)), (54, 54));
+    // Or while it only looks at how loud things are.
+    s.ask(Ask::WholeVolume(52));
+    turned(&s, |state| state.whole.volume = 54, Ask::WholeVolume(54));
+    s.desk.turn();
+    assert_eq!(s.shown.lock().unwrap().whole.volume, 54);
+    s.desk.turn();
+    assert_eq!((s.shown.lock().unwrap().whole.volume, mix::percent(world(|w| w.whole))), (54, 54));
+}
+
+#[test]
+fn what_sonar_said_is_forgotten_when_it_stops_answering() {
+    let mut s = scene();
+    let said = Routes::from([("Gaming".to_owned(), "headset".to_owned())]);
+    s.ask(Ask::Sonar(Some(said.clone())));
+    assert_eq!(s.desk.sound.routes, said);
+    let looks = || world(|w| w.looks);
+    let before = looks();
+    s.ask(Ask::Sonar(Some(said)));
+    assert_eq!(looks(), before, "nothing new was said");
+    s.ask(Ask::Sonar(None));
+    assert!(s.desk.sound.routes.is_empty() && looks() == before + 1);
+    s.ask(Ask::Sonar(None));
+    assert_eq!(looks(), before + 1);
 }
 
 #[test]
