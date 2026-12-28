@@ -11,7 +11,7 @@ use mixer::{
 };
 use popup::{
     look::{self, AMBER, BLUE, GREEN, QUIET, RED, ROOM, TEXT, WIDTH, bold, medium, white},
-    motion, paint,
+    motion, notice, paint,
     platform::{self, Event, Window},
 };
 use std::{
@@ -56,10 +56,14 @@ const ORANGE: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x5C);
 const CARD: Color32 = Color32::from_rgb(0x20, 0x23, 0x25);
 const LEAF: Color32 = Color32::from_rgb(0x34, 0xC1, 0x6B);
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
     Main,
     Menu,
+    /// What the new version brings.
+    News,
 }
 
 /// With the room for its shadow, for this many programs.
@@ -67,6 +71,7 @@ pub fn window_size(page: Page, many: usize) -> Vec2 {
     let height = match page {
         Page::Main => MARGIN + SWITCH + ABOVE + ROW * many.max(1) as f32 + BELOW,
         Page::Menu => 2.0 * MARGIN + OPTION * 3.0,
+        Page::News => notice::PAGE,
     };
     vec2(WIDTH, height) + Vec2::splat(2.0 * ROOM)
 }
@@ -106,6 +111,7 @@ pub struct App {
     opened: Instant,
     had_focus: bool,
     size: Vec2,
+    updates: renew::Updates,
     /// What would have been heard.
     #[cfg(test)]
     rung: Vec<Chime>,
@@ -135,6 +141,10 @@ impl App {
             waker.request_repaint();
         });
         let mut app = Self::with(window, reader, events);
+        // The one with made-up sound isn't the one to replace.
+        if !cfg!(feature = "pretend") {
+            app.updates = notice::begin(&cc.egui_ctx, NAME, VERSION, &["mixer.json"]);
+        }
         app.ask_for_keys();
         if quietly {
             app.waiting = true;
@@ -154,7 +164,9 @@ impl App {
 
     fn with(window: Window, reader: Reader, events: mpsc::Receiver<Event>) -> Self {
         let prefs = reader.prefs();
+        let updates = notice::asleep(NAME, VERSION, reader.file.parent().unwrap_or(&reader.file));
         let mut app = Self {
+            updates,
             window,
             reader,
             events,
@@ -348,6 +360,9 @@ impl App {
             // While the list closes, the window stays: it's see-through where nothing's drawn, and changing its size takes long.
             size.y += self.extra(state) + self.drawer.max(self.drawn_out(state));
         }
+        if self.page == Page::Menu && notice::offer(&self.updates).is_some() {
+            size.y += OPTION;
+        }
         size
     }
 
@@ -419,12 +434,17 @@ impl App {
         }
     }
 
-    fn draw(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
+    /// The bar and Alt + F4 can ask any window to close. That's for the window: Mixer goes on.
+    fn asked_to_close(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close();
         }
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        notice::drawn(&ctx);
         if self.settings.is_some() {
             self.draw_settings(ui);
             if self.settings.is_some() {
@@ -456,7 +476,7 @@ impl App {
         let top = if platform::hangs() { 0.0 } else { motion::near(&ctx, ctx.content_rect().height() - seen.y) };
         let sheet = Rect::from_min_size(pos2(0.0, top), seen).shrink(ROOM);
         let (focused, escape, beside) = ctx.input(|i| {
-            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at));
+            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at) && !(self.page == Page::Main && notice::on_badge(&self.updates, sheet, at)));
             (i.viewport().focused == Some(true), i.key_pressed(Key::Escape), beside)
         });
         // Clicking anywhere else closes it, on the shadow too.
@@ -465,10 +485,10 @@ impl App {
             self.had_focus = true;
             platform::has_focus();
         }
-        let back = escape && self.list.is_some();
+        let back = escape && (self.list.is_some() || self.page == Page::News);
         let escape = escape && !back;
         if back {
-            self.list = None;
+            (self.list, self.page) = (None, Page::Main);
         }
         if escape || beside || left {
             self.close();
@@ -499,8 +519,20 @@ impl App {
                             self.close();
                         }
                     }
+                    if notice::badge(ui, sheet, &self.updates) {
+                        self.page = Page::News;
+                    }
                 }
                 Page::Menu => self.menu(ui, sheet),
+                Page::News => {
+                    let logo = self.mark(ui.ctx(), 56.0);
+                    let draw = |painter: &Painter, at: Pos2, big: f32| {
+                        painter.image(logo.id(), Rect::from_center_size(at, Vec2::splat(big)), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                    };
+                    if !notice::page(ui, sheet, &self.updates, NAME, draw) {
+                        self.page = Page::Main;
+                    }
+                }
             }
         });
         self.focus = ctx.memory(|m| m.focused());
@@ -532,6 +564,7 @@ impl App {
 
     fn put_away(&mut self) {
         self.had_focus = false;
+        self.updates.seen();
         self.watch(false);
     }
 
@@ -718,16 +751,25 @@ impl App {
     }
 
     fn menu(&mut self, ui: &mut egui::Ui, sheet: Rect) {
+        let offer = notice::offer(&self.updates);
+        let first = usize::from(offer.is_some());
         let row = |at: usize| Rect::from_min_size(sheet.min + vec2(MARGIN, MARGIN + at as f32 * OPTION), vec2(WIDTH - 2.0 * MARGIN, OPTION));
-        if option(ui, row(0), "settings", "Settings", VIOLET, Tile::Sliders) {
+        if let Some(words) = offer
+            && option(ui, row(0), "update", &words, BLUE, Tile::Get)
+        {
+            self.updates.get();
+            self.turn_to(&ui.ctx().clone(), Page::News);
+            return;
+        }
+        if option(ui, row(first), "settings", "Settings", VIOLET, Tile::Sliders) {
             self.open_settings(&ui.ctx().clone(), settings::Section::Devices);
             return;
         }
-        if option(ui, row(1), "windows", "Windows sound settings", BLUE, Tile::Windows) {
+        if option(ui, row(first + 1), "windows", "Windows sound settings", BLUE, Tile::Windows) {
             platform::open_page("ms-settings:sound");
             self.close();
         }
-        if option(ui, row(2), "quit", &format!("Quit {NAME}"), RED, Tile::Power) {
+        if option(ui, row(first + 2), "quit", &format!("Quit {NAME}"), RED, Tile::Power) {
             self.window.hide();
             platform::leave();
         }
@@ -737,7 +779,13 @@ impl App {
 impl eframe::App for App {
     /// Also runs while the popup is hidden.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.asked_to_close(ctx);
+        // A new version is taking over, and whatever comes in is for that one.
+        if platform::is_aside() {
+            return;
+        }
         self.take_events(ctx);
+        notice::tend(&self.updates, NAME, true);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
@@ -1129,6 +1177,7 @@ enum Tile {
     Windows,
     Power,
     Alert,
+    Get,
 }
 
 /// A row of the menu: a coloured tile with a drawing, and words.
@@ -1164,6 +1213,11 @@ fn option(ui: &egui::Ui, rect: Rect, key: &str, words: &str, colour: Color32, ti
             for (y, x) in [(-3.5, 2.5), (3.5, -2.5)] {
                 paint::line(painter, &[middle + vec2(-6.5, y), middle + vec2(6.5, y)], false, 1.6, ink);
                 painter.circle_filled(middle + vec2(x, y), 2.9, ink);
+            }
+        }
+        Tile::Get => {
+            for points in [&[(0.0, -5.4), (0.0, 1.8)][..], &[(-3.1, -1.1), (0.0, 2.0), (3.1, -1.1)], &[(-4.8, 5.2), (4.8, 5.2)]] {
+                paint::line(painter, &points.iter().map(|(x, y)| middle + vec2(*x, *y)).collect::<Vec<_>>(), false, 1.8, ink);
             }
         }
         Tile::Alert => {

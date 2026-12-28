@@ -170,7 +170,27 @@ fn pictures() {
         screen.wait(0.5);
         screen
     };
+    use renew::Stage;
+    let mut screen = start(made_up(DESIGN), false);
+    for (name, stage) in [("found", Stage::Found), ("getting", Stage::Getting(62)), ("trouble", Stage::Trouble("No internet".into())), ("done", Stage::Done)] {
+        super::tests::found(&screen, stage);
+        for page in [Page::Main, Page::News] {
+            screen.app.page = page;
+            screen.wait(0.5);
+            save(&format!("update {name} {page:?}"), &screen);
+        }
+    }
+    super::tests::found(&screen, Stage::Quiet);
+    screen.app.page = Page::Main;
+    screen.wait(0.5);
+    save("update later", &screen);
+    screen.open(true);
+    save("update menu", &screen);
     use settings::Section;
+    let mut screen = settings(Section::About);
+    super::tests::found(&screen, Stage::Found);
+    screen.wait(0.5);
+    save("update about", &screen);
     let mut screen = settings(Section::Devices);
     save("s1 devices", &screen);
     screen.click_on("Favourite 2");

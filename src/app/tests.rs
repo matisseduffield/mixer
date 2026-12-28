@@ -4,6 +4,7 @@ use super::*;
 use eframe::egui::{Event as E, RawInput, Shape};
 use super::pictures::Paper;
 use mixer::mix::Whole;
+use renew::Stage;
 
 pub struct Screen {
     pub ctx: egui::Context,
@@ -42,7 +43,13 @@ impl Screen {
         look::style(&ctx);
         ctx.enable_accesskit();
         ctx.options_mut(|o| o.warn_on_id_clash = true);
-        let file = std::env::temp_dir().join(format!("mixer-app-{}-{:?}.json", std::process::id(), std::thread::current().id()));
+        let file = {
+            static MANY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let many = MANY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let folder = std::env::temp_dir().join(format!("mixer-app-{}-{many}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            folder.join("mixer.json")
+        };
         let (reader, asked) = Reader::still(file, state);
         let (tell, events) = mpsc::channel();
         let window = Window::of(&eframe::CreationContext::_new_kittest(ctx.clone()));
@@ -120,7 +127,7 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.app.reader.file);
+        let _ = std::fs::remove_dir_all(self.app.reader.file.parent().unwrap());
     }
 }
 
@@ -866,4 +873,128 @@ fn a_popup_without_the_focus_goes_when_someone_clicks_beside_it() {
     s.tell.send(Event::Beside).unwrap();
     s.wait(0.2);
     assert!(s.app.settings.is_some());
+}
+
+/// A new version, as if it had been found.
+pub fn found(s: &Screen, stage: Stage) {
+    s.app.updates.pretend("9.8.7", &["Remembers each headset", "Opens quicker"], stage);
+}
+
+#[test]
+fn a_new_version_is_told_about_on_the_corner() {
+    let mut s = opened();
+    let (words, size) = (s.words().len(), s.size());
+    found(&s, Stage::Found);
+    s.wait(0.5);
+    // Only the badge: the popup keeps its size and its words.
+    assert_eq!((s.words().len(), s.size()), (words, size));
+    assert!(s.delay > Duration::from_secs(3600), "it rests");
+    // The half of it that's outside the popup counts as well, and doesn't close it.
+    let sheet = Rect::from_min_size(Pos2::ZERO, size).shrink(ROOM);
+    s.click(sheet.right_top() + vec2(2.0, -2.0));
+    s.wait(0.5);
+    assert_eq!(s.words(), ["Mixer 9.8.7", "Remembers each headset", "Opens quicker", "Later", "Update"]);
+    s.click_on("Update");
+    assert_eq!(s.app.updates.stage(), Stage::Getting(0));
+    for (stage, words) in [
+        (Stage::Getting(62), &["Getting 9.8.7", "62%", "Stop"][..]),
+        (Stage::Ready, &["Got 9.8.7", "Waits until it’s free", "Stop"]),
+        (Stage::Starting, &["Starting 9.8.7", "One moment"]),
+        (Stage::Trouble("It didn’t start. The old one is back".into()), &["Didn’t update", "It didn’t start. The old one is back", "Later", "Again"]),
+        (Stage::Done, &["Mixer is up to date", "This is the new version", "OK"]),
+    ] {
+        found(&s, stage.clone());
+        s.wait(0.5);
+        assert_eq!(s.words(), words);
+        assert!(s.delay > Duration::from_secs(3600), "{stage:?} wants another frame");
+        let sheet = Rect::from_min_size(Pos2::ZERO, s.size()).shrink(ROOM + 7.0);
+        assert!(s.texts.iter().all(|(_, rect)| sheet.contains_rect(*rect)), "{stage:?} sticks out");
+    }
+    // Once it's been read that it's up to date, that goes.
+    s.click_on("OK");
+    s.wait(0.5);
+    assert_ne!(s.app.updates.stage(), Stage::Done);
+    assert_eq!((s.app.page, s.size()), (Page::Main, size));
+}
+
+/// The badge goes, and it can still be had from the menu and from the About page.
+#[test]
+fn later_leaves_it_one_press_away() {
+    let mut s = opened();
+    let size = s.size();
+    found(&s, Stage::Found);
+    s.wait(0.5);
+    let sheet = Rect::from_min_size(Pos2::ZERO, size).shrink(ROOM);
+    s.click(sheet.right_top() + vec2(2.0, -2.0));
+    s.wait(0.5);
+    s.click_on("Later");
+    s.wait(0.5);
+    assert_eq!((s.app.updates.stage(), s.app.page, s.size()), (Stage::Quiet, Page::Main, size));
+    assert!(!s.app.updates.dot());
+    let sheet = Rect::from_min_size(Pos2::ZERO, size).shrink(ROOM);
+    assert!(!notice::on_badge(&s.app.updates, sheet, sheet.right_top()));
+    s.open(true);
+    assert_eq!(s.words()[0], "Update to 9.8.7");
+    s.click_on("Update to 9.8.7");
+    s.wait(0.5);
+    assert_eq!((s.app.updates.stage(), s.app.page), (Stage::Getting(0), Page::News));
+    // Stopped, it's as left alone as before.
+    s.click_on("Stop");
+    found(&s, Stage::Quiet);
+    s.wait(0.5);
+    assert!(s.words().contains(&"Update") && s.words().contains(&"Later"));
+    s.app.open_settings(&s.ctx.clone(), settings::Section::About);
+    s.wait(0.5);
+    assert!(s.words().contains(&"Mixer 9.8.7") && s.words().contains(&"Update"), "{:?}", s.words());
+    // Escape goes back to the popup first.
+    s.app.close();
+    s.open(false);
+    s.app.page = Page::News;
+    s.wait(0.3);
+    s.key(Key::Escape, Default::default());
+    assert_eq!(s.app.page, Page::Main);
+}
+
+/// The bar and Alt + F4 can ask for it, also when nothing is drawn.
+#[test]
+fn closing_a_window_leaves_mixer_running() {
+    let mut s = opened();
+    for big in [false, true] {
+        if big {
+            s.app.open_settings(&s.ctx.clone(), settings::Section::General);
+        }
+        let mut input = RawInput::default();
+        input.viewports.entry(input.viewport_id).or_default().events.push(egui::ViewportEvent::Close);
+        let out = s.ctx.clone().run_logic(&input, |ctx| s.app.asked_to_close(ctx));
+        assert!(out.viewport_commands.values().flatten().any(|command| *command == egui::ViewportCommand::CancelClose), "all of Mixer would end");
+        assert!(s.app.settings.is_none());
+    }
+}
+
+fn opened() -> Screen {
+    let mut s = Screen::with(THREE);
+    s.open(false);
+    s
+}
+
+#[test]
+fn looking_for_versions_is_off_until_its_switched_on() {
+    let mut s = settings(settings::Section::About);
+    let said = s.app.reader.file.with_file_name("updates.json");
+    assert!(!s.app.updates.on() && !said.exists());
+    s.click_on("Tell me about new versions");
+    assert!(s.app.updates.on() && std::fs::read_to_string(&said).unwrap().contains("\"on\": true"));
+    found(&s, Stage::Found);
+    s.wait(0.5);
+    assert!(s.words().contains(&"Opens quicker") && !s.words().contains(&"Outputs") && s.words().contains(&"Files"));
+    s.click_on("Tell me about new versions");
+    assert!(!s.app.updates.on());
+    // Putting everything back switches it off too.
+    s.click_on("Tell me about new versions");
+    s.app.open_settings(&s.ctx.clone(), settings::Section::General);
+    s.wait(0.5);
+    s.click_on("Advanced options");
+    s.click_on("Reset settings");
+    s.click_on("Reset settings");
+    assert!(!s.app.updates.on());
 }

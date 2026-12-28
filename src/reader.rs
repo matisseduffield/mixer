@@ -55,7 +55,9 @@ impl Reader {
 
     /// After changing what's kept: it's written down, and the icon may have another drawing now.
     pub fn save(&self) {
-        let _ = self.kept.lock().unwrap().save(&self.file);
+        if !platform::is_aside() {
+            let _ = self.kept.lock().unwrap().save(&self.file);
+        }
         self.follow();
     }
 
@@ -90,7 +92,8 @@ fn take(state: &Mutex<State>, kept: &Mutex<Kept>, shown: &Mutex<Option<(Kind, St
     if !louder && before.is_none_or(|before| plays(&before) != plays(&fresh)) {
         platform::check_icon();
     }
-    if !louder {
+    // A new version that's starting has the file to itself.
+    if !louder && !platform::is_aside() {
         let mut kept = kept.lock().unwrap();
         if kept.fill(&fresh) || kept.calls != *calls {
             kept.calls = calls.clone();
