@@ -28,7 +28,7 @@ fn stream(path: &str, output: &str, volume: f32, playing: bool, heard: Option<u6
 }
 
 fn rows(streams: &[Stream], current: &str, now: u64) -> Vec<(String, u8)> {
-    apps(streams, &outputs(), Some(current), (now, mix::STAYS), |path| path.rsplit('\\').next().unwrap().to_owned()).into_iter().map(|app| (app.key, app.volume)).collect()
+    apps(streams, &outputs(), Some(current), (now, mix::STAYS), &Default::default(), |path| path.rsplit('\\').next().unwrap().to_owned()).into_iter().map(|app| (app.key, app.volume)).collect()
 }
 
 #[test]
@@ -42,6 +42,8 @@ fn outputs_have_short_names() {
         ("Digital Output (Realtek USB2.0 Audio)", "Realtek USB2.0 Audio"),
         ("Wired HyperX (Realtek USB2.0 Audio)", "Wired HyperX"),
         ("Speakers (Realtek(R) Audio)", "Realtek(R) Audio"),
+        ("Digital Audio (S/PDIF) (High Definition Audio Device)", "Digital Audio (S/PDIF)"),
+        ("Speakers (odd) thing)", "odd) thing"),
         ("3D Sound", "3D Sound"),
         ("", ""),
     ] {
@@ -89,7 +91,7 @@ fn a_program_has_one_row_and_its_loudness_is_that_of_where_it_plays() {
     ];
     // It plays on another output than the chosen one, and Sonar only passes things on.
     assert_eq!(rows(&streams, "gaming", 10), [("steam.exe".into(), 30)]);
-    let all = apps(&streams, &outputs(), Some("gaming"), (10, mix::STAYS), |_| "Steam".into());
+    let all = apps(&streams, &outputs(), Some("gaming"), (10, mix::STAYS), &Default::default(), |_| "Steam".into());
     assert_eq!(all[0].elsewhere.as_deref(), Some("Yeti X"));
     assert_eq!(where_it_plays(&streams, "steam.exe", Some("gaming")).as_deref(), Some("yeti"));
     // Quiet everywhere: the chosen output counts.
@@ -295,7 +297,7 @@ fn what_is_hidden_and_renamed_is_so_everywhere() {
     assert_eq!((face("sonar").name.as_str(), face("sonar").kind, face("headset").kind), ("Cans", Kind::Earbuds, Kind::Earbuds));
     assert_eq!(state.known(false).len(), 4);
     // Also behind the name of a program that plays there. Of two that are alike, nobody knows which it is.
-    let app = &apps(&[stream(r"C:\a\Game.exe", "headset", 1.0, true, None)], &state.outputs, Some("sonar"), (0, mix::STAYS), |_| "Game".into())[0];
+    let app = &apps(&[stream(r"C:\a\Game.exe", "headset", 1.0, true, None)], &state.outputs, Some("sonar"), (0, mix::STAYS), &Default::default(), |_| "Game".into())[0];
     assert_eq!(app.elsewhere.as_deref(), Some("Studio Wireless"));
     prefs.called.insert("headset".into(), "Kitchen".into());
     let place = |state: &mut State| {
@@ -317,4 +319,155 @@ fn a_microphone_is_called_after_what_it_is() {
     for (full, short) in [("Microphone (Yeti X)", "Yeti X"), ("Microphone (HyperX Cloud Alpha Wireless)", "HyperX Cloud Alpha Wireless"), ("Microphone Array (2- Realtek Audio)", "Realtek Audio"), ("SteelSeries Sonar - Microphone (SteelSeries Sonar Virtual Audio Device)", "SteelSeries Sonar - Microphone")] {
         assert_eq!(mix::short_name(full), short);
     }
+}
+
+#[test]
+fn a_copy_of_mixer_is_known_by_what_it_says_about_itself() {
+    let copy = std::env::temp_dir().join(format!("Not what you think {}.exe", std::process::id()));
+    std::fs::copy(env!("CARGO_BIN_EXE_mixer"), &copy).unwrap();
+    assert!(mixer::sound::is_mixer(copy.to_str().unwrap()));
+    std::fs::remove_file(copy).unwrap();
+}
+
+/// Outputs as Windows describes them: their id, what it calls them and what sort it says they are.
+fn described(all: &[(&str, &str, u32)]) -> Vec<Output> {
+    all.iter().map(|(id, full, form)| Output { full: full.to_string(), ..output(id, &short_name(full), Kind::guess(*form, full), is_made_up(full)) }).collect()
+}
+
+#[test]
+fn a_favourite_that_is_unplugged_does_not_become_something_like_it() {
+    // One chip has both, and the headphones are only there while they're in the socket.
+    let chip = described(&[("speakers", "Speakers (Realtek(R) Audio)", 1), ("phones", "Headphones (Realtek(R) Audio)", 3), ("screen", "1 - LG X (NVIDIA)", 9), ("twin", "2 - LG X (NVIDIA)", 9)]);
+    let without = |id: &str| chip.iter().filter(|o| o.id != id).cloned().collect::<Vec<_>>();
+    assert_eq!(Half::of(&chip[1]).find(&chip[..1]), None);
+    let mut kept = Kept { switch: [Some(Half::of(&chip[1])), Some(Half::of(&chip[2]))], picked: [true; 2], ..Default::default() };
+    fill(&mut kept, &chip);
+    let ids = |kept: &Kept| kept.switch.clone().map(|half| half.unwrap().id);
+    for gone in ["phones", "screen"] {
+        // Mixer may have been started again in between.
+        let mut kept: Kept = serde_json::from_value(serde_json::to_value(&kept).unwrap()).unwrap();
+        fill(&mut kept, &without(gone));
+        assert_eq!(ids(&kept), ["phones", "screen"], "without {gone}");
+        assert_eq!(kept.switch.iter().flatten().filter(|half| half.find(&without(gone)).is_none()).count(), 1);
+    }
+    // The other screen is another one, but this one in another socket is the same.
+    let mut moved = chip.clone();
+    moved[2].id = "other port".into();
+    assert!(fill(&mut kept, &moved));
+    assert_eq!(ids(&kept), ["phones", "other port"]);
+}
+
+#[test]
+fn what_shares_only_a_chip_is_no_socket_and_no_headset() {
+    let outputs = described(&[("speakers", "Speakers (Realtek(R) Audio)", 1), ("screen", "LG X (NVIDIA High Definition Audio)", 9), ("phones", "Headphones (Realtek(R) Audio)", 3), ("card", "Speakers (USB PnP Sound Device)", 1), ("yeti", "Speakers (Yeti X)", 1)]);
+    let mics = described(&[("array", "Microphone Array (Realtek(R) Audio)", 4), ("plug", "Microphone (USB PnP Sound Device)", 4), ("desk", "Microphone (Yeti X)", 4)]);
+    let state = State { outputs, mics: mics.into_iter().map(|o| Output { kind: Kind::Mic, ..o }).collect(), ..Default::default() };
+    let sockets: Vec<&str> = state.outputs.iter().filter(|o| state.is_socket(o)).map(|o| o.id.as_str()).collect();
+    assert_eq!(sockets, ["yeti"], "a microphone with a socket is one thing");
+    assert!(state.mics.iter().all(|mic| state.face(mic).kind == Kind::Mic));
+    let mut kept = Kept::default();
+    kept.fill(&State { outputs: state.outputs[..3].to_vec(), ..state.clone() });
+    assert_eq!(kept.switch.map(|half| half.unwrap().id), ["phones", "speakers"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn settings_are_not_lost_when_the_file_cannot_be_read_once() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = std::env::temp_dir().join(format!("mixer-unread-{}.json", std::process::id()));
+    let (bad, mut kept) = (file.with_extension("bad"), Kept::default());
+    kept.prefs.step = 5;
+    kept.save(&file).unwrap();
+    // A virus scanner has it for a moment.
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+    let scans = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(held);
+    });
+    assert_eq!(Kept::load(&file), kept);
+    scans.join().unwrap();
+    // Some editors put a mark in front.
+    std::fs::write(&file, "\u{feff}{\"prefs\": {\"step\": 5}}").unwrap();
+    assert_eq!(Kept::load(&file).prefs.step, 5);
+    assert!(!bad.exists());
+    // What can't be understood is about to be written over, so it's kept beside it.
+    std::fs::write(&file, "{\"prefs\": {\"step\": 5}").unwrap();
+    assert_eq!(Kept::load(&file), Kept::default());
+    assert_eq!(std::fs::read(&bad).unwrap(), std::fs::read(&file).unwrap());
+    for file in [file, bad] {
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
+fn settings_that_cannot_be_opened_are_never_written_over() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = std::env::temp_dir().join(format!("mixer-held-{}.json", std::process::id()));
+    let (desk, phones, screen) = (Output::new("desk", "Desk", Kind::Speakers), Output::new("phones", "Phones", Kind::Headset), Output::new("screen", "Screen", Kind::Screen));
+    let mut before = Kept { anchor: Some((1, 2)), calls: [("desk".to_owned(), "phones".to_owned())].into(), ..Default::default() };
+    (before.prefs.step, before.prefs.keys) = (5, [Some((3, 0x4D)), Some((3, 0x4E)), None]);
+    before.prefs.away.insert("old".into());
+    before.prefs.called.insert("desk".into(), "Big ones".into());
+    before.put(0, &phones);
+    before.put(1, &desk);
+    before.save(&file).unwrap();
+    // For longer than it's waited for.
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+    let mut kept = Kept::load(&file);
+    assert!(kept.unread && !kept.read_late(&file) && kept.save(&file).is_err());
+    kept.prefs.sounds = 1;
+    kept.prefs.keys[2] = Some((3, 0x4E));
+    kept.prefs.away.insert("new".into());
+    kept.prefs.called.insert("phones".into(), "Mine".into());
+    kept.put(1, &screen);
+    drop(held);
+    // It can be opened again, but it wasn't read yet.
+    assert!(kept.save(&file).is_err());
+    assert_eq!(Kept::load(&file), before);
+    assert!(kept.read_late(&file) && !kept.unread);
+    assert_eq!((kept.prefs.step, kept.prefs.sounds, kept.anchor, &kept.calls), (5, 1, Some((1, 2)), &before.calls));
+    assert_eq!(kept.prefs.keys, [Some((3, 0x4D)), None, Some((3, 0x4E))], "no two do the same");
+    assert_eq!(kept.prefs.away.iter().map(String::as_str).collect::<Vec<_>>(), ["new", "old"]);
+    assert_eq!(kept.prefs.called.values().map(String::as_str).collect::<Vec<_>>(), ["Big ones", "Mine"]);
+    assert_eq!(kept.switch.each_ref().map(|half| half.as_ref().map(|half| half.id.as_str())), [Some("phones"), Some("screen")]);
+    kept.save(&file).unwrap();
+    assert_eq!(Kept::load(&file), kept);
+    std::fs::remove_file(&file).unwrap();
+    assert!(!Kept::load(&file).unread, "there's nothing to lose the first time");
+}
+
+#[test]
+fn two_that_would_look_the_same_say_how_they_differ() {
+    let mics = |all| State { mics: described(all).into_iter().map(|o| Output { kind: Kind::Mic, ..o }).collect(), ..Default::default() };
+    let chip = mics(&[("front", "Microphone (Realtek(R) Audio)", 4), ("line", "Line In (Realtek(R) Audio)", 2)]);
+    assert_eq!(faces(&chip, true), ["Realtek(R) Audio, Microphone", "Realtek(R) Audio, Line In"]);
+    // Two of one make, which Windows numbers.
+    let same = mics(&[("one", "Microphone (Yeti X)", 4), ("two", "Microphone (2- Yeti X)", 4)]);
+    assert_eq!(faces(&same, true), ["Yeti X, Microphone", "Yeti X, 2- Yeti X"]);
+    // In another language the first word says nothing either, and only the rest does.
+    let german = State { outputs: described(&[("a", "Kopfhörer (HyperX Cloud)", 3), ("b", "Kopfhörer (WH-1000XM4)", 3)]), ..Default::default() };
+    assert_eq!(faces(&german, false), ["Kopfhörer, HyperX Cloud", "Kopfhörer, WH-1000XM4"]);
+}
+
+#[test]
+fn a_favourite_keeps_its_name_and_drawing_in_another_port() {
+    let mut state = State { outputs: outputs(), ..Default::default() };
+    let mut kept = Kept::default();
+    kept.fill(&state);
+    let id = kept.switch[0].as_ref().unwrap().id.clone();
+    kept.prefs.called.insert(id.clone(), "Cans".into());
+    kept.prefs.drawn.insert(id.clone(), Kind::Earbuds);
+    kept.prefs.away.insert(id.clone());
+    // What the popup has of it is a copy, which is kept again after every change.
+    let mut copy = kept.prefs.clone();
+    let at = state.outputs.iter().position(|o| o.id == id).unwrap();
+    state.outputs[at].id = "other port".into();
+    assert!(kept.fill(&state));
+    for (from, to) in std::mem::take(&mut kept.moved) {
+        copy.carry(&from, &to);
+    }
+    assert_eq!(copy, kept.prefs);
+    kept.prefs.dress(&mut state);
+    assert_eq!((state.outputs[at].called.as_deref(), state.outputs[at].drawn, state.outputs[at].hidden), (Some("Cans"), Some(Kind::Earbuds), true));
+    assert!(!kept.prefs.called.contains_key(&id));
 }

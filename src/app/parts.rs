@@ -157,6 +157,10 @@ pub fn toggle(ui: &egui::Ui, middle: Pos2, id: Id, on: bool) {
 pub fn part(ui: &egui::Ui, area: Rect) -> egui::Ui {
     let mut part = egui::Ui::new(ui.ctx().clone(), ui.scope_id().with(("part", area.min.x as i32, area.min.y as i32)), egui::UiBuilder::new().layer_id(ui.layer_id()).max_rect(area));
     part.set_clip_rect(area.intersect(ui.clip_rect()));
+    if !ui.is_enabled() {
+        part.disable();
+    }
+    // Last, as what's disabled is dimmed otherwise.
     part.set_opacity(ui.opacity());
     part
 }
@@ -172,6 +176,8 @@ pub enum Tail<'a> {
     Value(&'a str),
     Switch(bool),
     More,
+    /// Whoever asked for the line draws it. This is what it says.
+    Own(&'a str),
     Nothing,
 }
 
@@ -189,7 +195,8 @@ pub fn item(ui: &egui::Ui, rect: Rect, item: &Item<'_>) -> Response {
     let answer = ui.interact(rect, Id::unique(("item", item.words)), Sense::click());
     answer.widget_info(|| match item.tail {
         Tail::Switch(on) => egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, item.words),
-        _ => egui::WidgetInfo::labeled(egui::Role::Button, true, item.words),
+        Tail::Value(value) | Tail::Own(value) => egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}: {value}", item.words)),
+        Tail::More | Tail::Nothing => egui::WidgetInfo::labeled(egui::Role::Button, true, item.words),
     });
     let (ctx, painter) = (ui.ctx(), ui.painter());
     if item.below {
@@ -205,7 +212,7 @@ pub fn item(ui: &egui::Ui, rect: Rect, item: &Item<'_>) -> Response {
         Tail::Value(value) => drop(write_to(painter, end, value, medium(13.5), rect.width() * 0.55, QUIET.lerp_to_gamma(TEXT, lit))),
         Tail::Switch(on) => toggle(ui, end - vec2(17.0, 0.0), answer.id, on),
         Tail::More => draw(painter, end - vec2(5.0, 0.0), Icon::Right, 14.0, 1.6, QUIET.lerp_to_gamma(TEXT, lit)),
-        Tail::Nothing => {}
+        Tail::Own(_) | Tail::Nothing => {}
     }
     answer
 }

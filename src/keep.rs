@@ -4,7 +4,9 @@ use crate::mix::{Kind, Output, State};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Write,
     path::Path,
+    time::Duration,
 };
 
 /// An output on the switch. Plugged in elsewhere it gets another id, so its name counts as well.
@@ -13,17 +15,30 @@ pub struct Half {
     pub id: String,
     pub name: String,
     pub kind: Kind,
+    /// Others just like it that were there beside it, such as a second screen of the same make. Those are never it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    twins: BTreeSet<String>,
 }
 
 impl Half {
     pub fn of(output: &Output) -> Self {
-        Self { id: output.id.clone(), name: output.name.clone(), kind: output.kind }
+        Self { id: output.id.clone(), name: output.name.clone(), kind: output.kind, twins: BTreeSet::new() }
+    }
+
+    /// The speakers and the headphones of one chip have the same name.
+    fn is_like(&self, output: &Output) -> bool {
+        output.name == self.name && output.kind == self.kind && !output.name.is_empty()
+    }
+
+    /// Whether it may be this one, plugged in elsewhere.
+    fn may_be(&self, output: &Output) -> bool {
+        self.is_like(output) && !self.twins.contains(&output.id)
     }
 
     /// The output it stands for, if that's plugged in.
     pub fn find<'a>(&self, outputs: &'a [Output]) -> Option<&'a Output> {
         let there = || outputs.iter().filter(|o| !o.off);
-        there().find(|o| o.id == self.id).or_else(|| there().find(|o| o.name == self.name && !o.name.is_empty()))
+        there().find(|o| o.id == self.id).or_else(|| there().find(|o| self.may_be(o)))
     }
 }
 
@@ -111,6 +126,36 @@ impl Prefs {
         read
     }
 
+    /// What was said about a device goes along to its new id.
+    pub fn carry(&mut self, from: &str, to: &str) {
+        if let Some(called) = self.called.remove(from) {
+            self.called.insert(to.to_owned(), called);
+        }
+        if let Some(drawn) = self.drawn.remove(from) {
+            self.drawn.insert(to.to_owned(), drawn);
+        }
+        if self.away.remove(from) {
+            self.away.insert(to.to_owned());
+        }
+    }
+
+    /// Read later than it should have been: what was chosen meanwhile, when the usual counted, comes on top.
+    fn after(self, meanwhile: &Self) -> Self {
+        let read = |prefs: &Self| serde_json::to_value(prefs).unwrap_or_default();
+        let (mut all, new, usual) = (read(&self), read(meanwhile), read(&Self::default()));
+        for (name, value) in new.as_object().into_iter().flatten().filter(|(name, value)| usual[name.as_str()] != **value) {
+            match (all.get_mut(name), value) {
+                (Some(serde_json::Value::Object(all)), serde_json::Value::Object(more)) => all.extend(more.clone()),
+                _ => all[name.as_str()] = value.clone(),
+            }
+        }
+        let mut both = Self::read(&all);
+        both.away.extend(self.away);
+        // No two do the same.
+        both.keys = [0, 1, 2].map(|at| meanwhile.keys[at].or(self.keys[at].filter(|keys| !meanwhile.keys.contains(&Some(*keys)))));
+        both
+    }
+
     /// Writes on every output and microphone what its owner made of it.
     pub fn dress(&self, state: &mut State) {
         for one in state.outputs.iter_mut().chain(&mut state.mics) {
@@ -140,6 +185,12 @@ pub struct Kept {
     pub calls: BTreeMap<String, String>,
     pub anchor: Option<(i32, i32)>,
     pub prefs: Prefs,
+    /// Favourites that were plugged in elsewhere, from which id to which. The popup has a copy of `prefs` where that has to be done too.
+    #[serde(skip)]
+    pub moved: Vec<(String, String)>,
+    /// The file is there but couldn't be opened yet. Until it's read nothing is written over it.
+    #[serde(skip)]
+    pub unread: bool,
 }
 
 impl Kept {
@@ -150,14 +201,18 @@ impl Kept {
         let before = self.switch.clone();
         for side in [0, 1] {
             let other = self.switch[1 - side].as_ref().map(|half| half.id.clone());
-            if let Some(half) = &mut self.switch[side]
-                && outputs.iter().all(|o| o.id != half.id)
-            {
-                let mut same = outputs.iter().filter(|o| o.name == half.name && !o.name.is_empty() && Some(&o.id) != other.as_ref());
-                // Of two that are alike, nobody knows which it was.
-                if let (Some(moved), None) = (same.next(), same.next()) {
-                    half.id = moved.id.clone();
-                }
+            let Some(half) = &mut self.switch[side] else { continue };
+            if outputs.iter().any(|o| o.id == half.id) {
+                let twins: Vec<String> = outputs.iter().filter(|o| o.id != half.id && half.is_like(o)).map(|o| o.id.clone()).collect();
+                half.twins.extend(twins);
+                continue;
+            }
+            let mut same = outputs.iter().filter(|o| half.may_be(o) && Some(&o.id) != other.as_ref());
+            // Of two that are alike, nobody knows which it was.
+            if let (Some(moved), None) = (same.next(), same.next()) {
+                let from = std::mem::replace(&mut half.id, moved.id.clone());
+                self.prefs.carry(&from, &moved.id);
+                self.moved.push((from, moved.id.clone()));
             }
         }
         for side in [0, 1] {
@@ -180,36 +235,92 @@ impl Kept {
 
     /// Puts an output on one side. If it was on the other, they trade places.
     pub fn put(&mut self, side: usize, output: &Output) {
-        let on_other = self.switch[1 - side].as_ref().is_some_and(|half| half.id == output.id);
+        self.put_half(side, Half::of(output));
+    }
+
+    fn put_half(&mut self, side: usize, new: Half) {
+        let on_other = self.switch[1 - side].as_ref().is_some_and(|half| half.id == new.id);
         self.picked[side] = true;
         if on_other {
             self.switch.swap(0, 1);
             self.picked = [true; 2];
-        } else if self.switch[side].as_ref().is_none_or(|half| half.id != output.id) {
-            self.switch[side] = Some(Half::of(output));
+        } else if self.switch[side].as_ref().is_none_or(|half| half.id != new.id) {
+            self.switch[side] = Some(new);
         }
     }
 
-    /// Whatever can't be read, such as something a later version wrote, is left out and the rest still counts.
+    /// Whatever can't be read, such as something a later version wrote, is left out and the rest still counts. If that's all of it, the
+    /// file stays beside the new one, as `mixer.bad`. If it can't even be opened, it's `unread`.
     pub fn load(path: &Path) -> Self {
-        let Some(all) = std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok()) else { return Self::default() };
+        match patiently(|| std::fs::read(path)) {
+            Ok(bytes) => Self::from(bytes, path),
+            Err(why) => Self { unread: why.kind() != std::io::ErrorKind::NotFound, ..Self::default() },
+        }
+    }
+
+    /// Another try, without waiting, if the file couldn't be opened before. True if it's read now. What was done meanwhile still counts.
+    pub fn read_late(&mut self, path: &Path) -> bool {
+        if !self.unread {
+            return false;
+        }
+        let found = match std::fs::read(path) {
+            Ok(bytes) => Self::from(bytes, path),
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(_) => return false,
+        };
+        let meanwhile = std::mem::replace(self, found);
+        self.prefs = std::mem::take(&mut self.prefs).after(&meanwhile.prefs);
+        self.anchor = meanwhile.anchor.or(self.anchor);
+        self.calls.extend(meanwhile.calls);
+        for (side, half) in meanwhile.switch.into_iter().enumerate() {
+            if let Some(half) = half.filter(|_| meanwhile.picked[side]) {
+                self.put_half(side, half);
+            }
+        }
+        true
+    }
+
+    fn from(bytes: Vec<u8>, path: &Path) -> Self {
+        // Some editors put a mark in front.
+        let Some(all) = serde_json::from_slice::<serde_json::Value>(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).ok().filter(serde_json::Value::is_object) else {
+            let _ = std::fs::write(path.with_extension("bad"), bytes);
+            return Self::default();
+        };
         fn read<T: serde::de::DeserializeOwned>(from: Option<&serde_json::Value>) -> Option<T> {
             from.and_then(|v| serde_json::from_value(v.clone()).ok())
         }
         // One by one, so that a side that can't be read doesn't take the other along.
         let calls = all["calls"].as_object().into_iter().flatten().filter_map(|(at, to)| Some((at.clone(), to.as_str()?.to_owned()))).collect();
-        Self { switch: [0, 1].map(|side| read(all["switch"].get(side))), picked: read(all.get("picked")).unwrap_or_default(), calls, anchor: read(all.get("anchor")), prefs: Prefs::read(&all["prefs"]) }
+        Self { switch: [0, 1].map(|side| read(all["switch"].get(side))), picked: read(all.get("picked")).unwrap_or_default(), calls, anchor: read(all.get("anchor")), prefs: Prefs::read(&all["prefs"]), moved: Vec::new(), unread: false }
     }
 
-    /// Written beside the old one first, so there's always a whole one.
+    /// Written beside the old one first, and all the way to the disk, so there's always a whole one, also after a power cut.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if self.unread {
+            return Err(std::io::ErrorKind::ResourceBusy.into());
+        }
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)?;
         }
         let fresh = path.with_extension("new");
-        std::fs::write(&fresh, serde_json::to_vec_pretty(self)?)?;
+        let mut file = std::fs::File::create(&fresh)?;
+        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&fresh, path)
     }
+}
+
+/// Virus scanners and backups hold on to a file for a moment, and Windows then lets nobody else at it.
+fn patiently<T>(action: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+    for wait in [10, 30, 60, 120, 250, 500, 1000] {
+        match action() {
+            // 5 is access denied, 32 and 33 mean another program has it open.
+            Err(why) if matches!(why.raw_os_error(), Some(5 | 32 | 33)) => std::thread::sleep(Duration::from_millis(wait)),
+            done => return done,
+        }
+    }
+    action()
 }
 
 /// How well an output fits a side by itself, 0 being not at all. Sonar's counts as what's behind it, and a little more: whoever has

@@ -3,7 +3,7 @@
 use super::*;
 use eframe::egui::{Event as E, RawInput, Shape};
 use super::pictures::Paper;
-use mixer::mix::Whole;
+use mixer::{keep::Kept, mix::Whole};
 use renew::Stage;
 
 pub struct Screen {
@@ -275,6 +275,32 @@ fn what_is_kept_out_is_not_there_right_after_a_start_either() {
 }
 
 #[test]
+fn a_choice_made_while_the_settings_cannot_be_opened_leaves_the_others_alone() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut s = Screen::with(THREE);
+    let file = s.app.reader.file.clone();
+    let mut before = Kept::default();
+    (before.prefs.step, before.calls) = (5, [("a".to_owned(), "b".to_owned())].into());
+    before.save(&file).unwrap();
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+    *s.app.reader.kept.lock().unwrap() = Kept::load(&file);
+    s.app.prefs.numbers = false;
+    s.app.keep_prefs();
+    assert!(s.asks().is_empty());
+    drop(held);
+    assert_eq!(Kept::load(&file), before);
+    // Nobody has to do anything for it: after a minute they're tried again.
+    s.app.try_again(&s.ctx.clone());
+    assert_eq!(s.app.prefs.step, 2, "not that soon");
+    s.app.again = Instant::now();
+    s.app.try_again(&s.ctx.clone());
+    assert_eq!((s.app.prefs.step, s.app.prefs.numbers), (5, false));
+    assert_eq!(s.asks(), [Ask::Calls(before.calls.clone())]);
+    let now = Kept::load(&file);
+    assert_eq!((&now.prefs, &now.calls), (&s.app.prefs, &before.calls));
+}
+
+#[test]
 fn a_double_click_on_the_icon_swaps_and_shows_it() {
     let mut s = Screen::with(THREE);
     s.tell.send(Event::Opened { menu: false }).unwrap();
@@ -300,6 +326,23 @@ fn an_unplugged_favourite_is_left_alone() {
     s.tell.send(Event::Swap).unwrap();
     s.frame(Vec::new());
     assert!(s.asks().is_empty());
+}
+
+#[test]
+fn a_swap_goes_to_the_favourite_that_is_there() {
+    let mut s = Screen::with(THREE);
+    {
+        // The headset is off, and Windows went on with something else.
+        let mut state = s.app.reader.state.lock().unwrap();
+        state.outputs.remove(0);
+        state.current = Some("c".into());
+    }
+    // With the only one there in use, there's nothing to swap.
+    for asks in [&[Ask::Output("b".into())][..], &[]] {
+        s.tell.send(Event::Swap).unwrap();
+        s.frame(Vec::new());
+        assert_eq!(s.asks(), asks);
+    }
 }
 
 #[test]
@@ -683,11 +726,71 @@ fn a_favourite_is_chosen_in_the_settings_and_kept() {
     s.click_on("Favourite 2");
     s.click_on("Monitor");
     assert_eq!(s.app.reader.kept.lock().unwrap().switch[1].as_ref().unwrap().id, "c");
-    assert_eq!(mixer::keep::Kept::load(&s.app.reader.file).switch[1].as_ref().unwrap().id, "c");
+    assert_eq!(Kept::load(&s.app.reader.file).switch[1].as_ref().unwrap().id, "c");
     s.app.close();
     s.tell.send(Event::Swap).unwrap();
     s.frame(Vec::new());
     assert_eq!(s.asks(), [Ask::Output("c".into())]);
+}
+
+#[test]
+fn any_of_many_outputs_can_be_a_favourite() {
+    let mut s = settings(settings::Section::Devices);
+    s.app.reader.state.lock().unwrap().outputs.extend((0..14).map(|at| Output::new(&format!("more {at}"), &format!("Output {at}"), Kind::Speakers)));
+    s.click_on("Favourite 2");
+    s.wait(0.5);
+    assert!(!s.words().contains(&"Output 13"), "there are more than fit");
+    s.frame(vec![E::PointerMoved(s.texts.iter().filter(|(t, _)| t == "Output 2").last().unwrap().1.center())]);
+    s.frame(vec![wheel(-20.0)]);
+    s.wait(0.5);
+    assert_eq!(s.app.scroll[0], 0.0, "what's behind it stays where it is");
+    s.click_on("Output 13");
+    assert_eq!(s.app.reader.kept.lock().unwrap().switch[1].as_ref().unwrap().id, "more 13");
+    // Next time that one is in view from the start.
+    s.wait(0.5);
+    s.click_on("Favourite 2");
+    s.frame(Vec::new());
+    assert!(s.told.as_ref().unwrap().nodes.iter().any(|(_, node)| node.role() == egui::accesskit::Role::RadioButton && node.label().is_some_and(|label| label.starts_with("Output 13"))));
+}
+
+#[test]
+fn the_keyboard_only_gets_to_what_is_open_over_a_page() {
+    let mut s = settings(settings::Section::Devices);
+    // What has the focus, by what a screen reader is told.
+    let on = |s: &Screen| {
+        let told = s.told.as_ref().unwrap();
+        told.nodes.iter().find(|(id, _)| *id == told.focus).and_then(|(_, node)| node.label().map(str::to_owned)).unwrap_or_default()
+    };
+    let tab = |s: &mut Screen| {
+        s.key(Key::Tab, Default::default());
+        on(s)
+    };
+    let all: Vec<String> = (0..20).map(|_| tab(&mut s)).collect();
+    assert!(all.iter().all(|name| !name.is_empty()), "nobody knows what one of these is: {all:?}");
+    assert!((0..30).any(|_| tab(&mut s).starts_with("Favourite 2")));
+    s.key(Key::Enter, Default::default());
+    s.wait(0.3);
+    // It begins at the one it is, and stays in there.
+    let mut went = vec![on(&s)];
+    went.extend((0..3).map(|_| tab(&mut s)));
+    assert_eq!(went, ["Desk Speakers Speakers", "Monitor A very long name for a television in the living room", "Headset Studio Headphones", "Desk Speakers Speakers"]);
+    s.key(Key::Tab, Default::default());
+    s.key(Key::Enter, Default::default());
+    assert_eq!(s.app.reader.kept.lock().unwrap().switch[1].as_ref().unwrap().id, "c");
+    // Back to where it was opened, also after Escape.
+    s.wait(0.3);
+    assert!(on(&s).starts_with("Favourite 2"), "{}", on(&s));
+    s.key(Key::Enter, Default::default());
+    s.wait(0.3);
+    s.key(Key::Escape, Default::default());
+    s.wait(0.3);
+    assert!(on(&s).starts_with("Favourite 2"), "{}", on(&s));
+    // A device's name is typed right away.
+    assert!((0..30).any(|_| tab(&mut s).starts_with("Desk Speakers")));
+    s.key(Key::Enter, Default::default());
+    s.wait(0.3);
+    s.frame(vec![E::Text("Kitchen".into())]);
+    assert_eq!(s.app.prefs.called["b"], "Kitchen");
 }
 
 #[test]
@@ -700,7 +803,7 @@ fn a_device_gets_another_name_and_drawing_and_leaves_the_list() {
     s.click_on("In the list");
     let prefs = s.app.prefs.clone();
     assert_eq!((prefs.called["b"].as_str(), prefs.drawn["b"], prefs.away.contains("b")), ("Kitchen", Kind::Earbuds, true));
-    assert_eq!(mixer::keep::Kept::load(&s.app.reader.file).prefs, prefs);
+    assert_eq!(Kept::load(&s.app.reader.file).prefs, prefs);
     // Escape closes that first, and then the window.
     s.key(Key::Escape, Default::default());
     assert!(s.app.settings.is_some());
@@ -767,6 +870,27 @@ fn a_shortcut_is_pressed_to_be_set() {
 }
 
 #[test]
+fn a_screen_reader_hears_what_stands_behind_a_line() {
+    let mut s = settings(settings::Section::General);
+    let says = |s: &mut Screen, what: &str| {
+        s.frame(Vec::new());
+        assert!(s.told.as_ref().unwrap().nodes.iter().any(|(_, node)| node.label() == Some(what)), "nobody said {what}");
+    };
+    s.app.prefs.keys[0] = Some((3, 0x4D));
+    says(&mut s, "Open Mixer: Ctrl + Alt + M");
+    says(&mut s, "Swap output: Off");
+    s.app.taken[0] = true;
+    says(&mut s, "Open Mixer: Ctrl + Alt + M is taken");
+    s.click_on("Swap output");
+    says(&mut s, "Swap output: Press the keys");
+    s.key(Key::M, Default::default());
+    says(&mut s, "Swap output: Hold two of Ctrl, Alt and Shift");
+    s.click_on("Advanced options");
+    s.click_on("Reset settings");
+    says(&mut s, "Reset settings: Press again");
+}
+
+#[test]
 fn everything_goes_back_only_when_asked_twice() {
     let mut s = settings(settings::Section::General);
     s.click_on("Double-click the icon to swap");
@@ -817,6 +941,46 @@ fn the_settings_fit_and_rest() {
             assert!(s.texts[i + 1..].iter().all(|(_, other)| !other.shrink(1.0).intersects(*rect)), "{text} runs into something in {section:?}");
         }
     }
+}
+
+#[test]
+fn on_a_low_screen_all_of_the_settings_are_smaller() {
+    // As high as a usual screen at 200%, without its bar.
+    const LOW: (i32, i32) = (1920, 984);
+    let mut s = Screen::scaled(State::default(), 2.0);
+    s.app.room = |_| Some(LOW);
+    s.open(true);
+    assert_eq!(s.ctx.pixels_per_point(), 2.0);
+    s.click_on("Settings");
+    s.wait(0.5);
+    let size = settings::SETTINGS * s.ctx.pixels_per_point();
+    assert!(size.y <= LOW.1 as f32 + 0.5 && size.y > LOW.1 as f32 - 2.0, "{size}");
+    assert!(s.delay > Duration::from_secs(3600), "it settles at that");
+    // On a screen with room for it they're as big as ever, and so is the popup.
+    s.app.room = |_| Some((3840, 2064));
+    s.wait(0.1);
+    assert_eq!(s.ctx.pixels_per_point(), 2.0);
+    s.app.room = |_| Some(LOW);
+    s.wait(0.1);
+    s.app.close();
+    s.open(false);
+    assert_eq!(s.ctx.pixels_per_point(), 2.0);
+}
+
+#[test]
+fn the_settings_rest_with_the_keyboard_on_a_row_and_the_wheel_still_works() {
+    let mut s = settings(settings::Section::Devices);
+    s.app.reader.state.lock().unwrap().outputs.extend((0..9).map(|at| Output::new(&format!("more {at}"), &format!("Output {at}"), Kind::Speakers)));
+    assert!((0..30).any(|_| {
+        s.key(Key::Tab, Default::default());
+        s.ctx.memory(|m| m.focused()) == Some(Id::unique(("device", "a")))
+    }));
+    s.wait(0.5);
+    assert!(s.delay > Duration::from_secs(3600), "it wants another frame in {:?}", s.delay);
+    let row = s.texts.iter().filter(|(t, _)| t == "Desk Speakers").last().unwrap().1.center();
+    s.frame(vec![E::PointerMoved(row), wheel(-3.0)]);
+    s.wait(0.5);
+    assert!(s.app.scroll[0] > 0.0);
 }
 
 #[test]

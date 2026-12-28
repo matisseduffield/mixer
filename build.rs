@@ -8,6 +8,9 @@ fn main() {
         let mut resource = winresource::WindowsResource::new();
         resource.set_icon("assets/icon.ico");
         resource.set("ProductName", name).set("FileDescription", name).set("OriginalFilename", &format!("{name}.exe"));
-        resource.compile().expect("the Windows icon and version details should compile");
+        // Copies know each other by this, see `says_mixer` in src/sound.rs.
+        resource.set("Comments", &std::env::var("CARGO_PKG_REPOSITORY").expect("cargo says where it's from"));
+        // Not for the examples: a player that's made to look like Discord has to be in the list.
+        resource.compile_for("mixer").expect("the Windows icon and version details should compile");
     }
 }

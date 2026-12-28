@@ -7,13 +7,16 @@ it only talks to this PC, and online only to look for new versions if that's swi
   from, with a slider at its foot: for all sound, or for the microphone. Under them is a row for each program.
 - **Double-click** the icon to go to the other of two favourites; the popup shows it. A click with the wheel does that without opening
   anything, but the Smooth taskbar (0.5.0) doesn't pass that click on. **Right-click** for the settings, Windows' own, and Quit.
-- The icon shows where the sound goes, and a crossed-out microphone while that's muted.
+- The icon shows where the sound goes, and a crossed-out microphone while that's muted. If Windows has another one for calls, both are
+  muted, and it only says so while both are.
 - Rows are programs that play, or did in the last half hour, the latest first. If there are none, it's whatever could play, and
   without any of those it's the volume of everything. Six are in view; with more, the wheel over the logos goes through them.
 - Click a logo to mute. The wheel over a slider changes it by 2, a double-click makes it 100.
 - The lighter part of the blue is how loud it is right now.
 - Small sounds when something is switched or muted are off until they're turned on in the settings. They're made in `src/chime.rs`, and
-  Mixer leaves itself out of its own list of programs that play.
+  Mixer leaves itself out of its own list of programs that play. Other copies too, as Windows may still list one that was closed long
+  ago: they're known by what the file says about itself (`is_mixer` in `sound.rs`), whatever it's called. So are programs that
+  were deleted, unless they play or still run (`is_gone`).
 - **Settings**: the two favourites, a name and a drawing for each device and which are in the lists, which programs show up and for how
   long, how the popup looks, and shortcuts that open Mixer, swap the output or mute the microphone. What's rarely needed is behind
   Advanced options.
@@ -40,10 +43,14 @@ it only talks to this PC, and online only to look for new versions if that's swi
 
 - `src/sound.rs` is all that talks to Windows about sound. `src/mix.rs` decides what's shown, `src/app.rs` draws the popup and
   `src/app/settings.rs` the settings, from the same parts as Swap's (`src/app/parts.rs`).
-- Everything that's kept is in `%APPDATA%\Mixer\mixer.json`. `MIXER_DIR` puts that somewhere else, for testing.
+- Everything that's kept is in `%APPDATA%\Mixer\mixer.json`. `MIXER_DIR` puts that somewhere else, for testing. If it can't be understood,
+  it's kept as `mixer.bad` and Mixer starts afresh. If it can't be opened, it's never written over: Mixer tries again every minute, and
+  what was chosen meanwhile comes on top of what's in there.
 - `popup/` is shared with Charge. Newer here than in Charge 0.2.0: the click with the wheel, `open_page`, and Windows can no longer
   draw a title bar over the popup for a moment (`all_of_it` in `platform.rs`). Also `Event::Closed`, `motion::drift` for the loudness,
   Ctrl and plus no longer enlarge it, and `--quit` waits until the old copy is gone.
+  Newer still: letters that Inter lacks come from Windows' own fonts, read only when one is needed (`look.rs`), and `Window::room` says
+  how much of the screen the settings can have. On a low screen Mixer draws them smaller, so that all of them fit (`App::fit`).
 - A bar that starts after Mixer, as Smooth does, can miss the icon. So it's put there again a few times in the first two minutes, after a
   bar says it's new, and when a program starts or stops playing (`check_icon`, from Charge 0.2.2).
 - Logos are some of Stash's (`assets/logos.txt`). Other programs show their own icon.
@@ -84,7 +91,7 @@ In the moving picture on the page, the app's own code drew its windows, with mad
 
 Off until someone switches on "Tell me about new versions" on the About page. While it's off nothing is ever asked. Switched on it asks
 GitHub right away and then once a day, for one small text beside the newest release, `update.txt`. GitHub sees the name Mixer and an
-address, as with any download, and nothing else.
+address, as with any download, and nothing else. Without an answer it says so and tries again every hour.
 
 - `renew/` does the work and has no window code: looking, getting, checking, putting in place. `popup/src/notice.rs` is what's seen: a
   dot on the icon, a badge on the popup's corner, the page it opens, a line in the menu, and the card and switch on the About page.

@@ -42,6 +42,10 @@ pub struct Settings {
     pub section: Section,
     advanced: bool,
     over: Option<Over>,
+    /// It wasn't drawn yet.
+    fresh: bool,
+    /// What opened it, if that was with the keyboard. That gets back there afterwards.
+    opener: Option<Id>,
     /// Which of the shortcuts the next keys are for, and whether the last ones wouldn't do.
     listening: Option<usize>,
     wrong: bool,
@@ -51,11 +55,23 @@ pub struct Settings {
 
 impl Settings {
     pub fn at(section: Section) -> Self {
-        Self { section, advanced: false, over: None, listening: None, wrong: false, sure: false }
+        Self { section, advanced: false, over: None, fresh: false, opener: None, listening: None, wrong: false, sure: false }
     }
 
     pub fn listening(&self) -> bool {
         self.listening.is_some()
+    }
+
+    /// The keyboard goes back to what opened the thing that's closing.
+    fn give_back(&mut self, ctx: &egui::Context) {
+        if let Some(opener) = self.opener.take() {
+            ctx.memory_mut(|m| m.request_focus(opener));
+        }
+    }
+
+    /// Whether something is open over the page.
+    pub fn covered(&self) -> bool {
+        self.over.is_some()
     }
 }
 
@@ -103,14 +119,20 @@ impl App {
             let ctx = ui.ctx().clone();
             let all = Rect::from_min_size(Pos2::ZERO, SETTINGS);
             ui.painter().rect_filled(all, 0.0, look::PANEL);
-            if ui.interact(all, Id::unique("window"), Sense::drag()).drag_started_by(PointerButton::Primary) {
+            if ui.interact(all, Id::unique("window"), Sense::DRAG).drag_started_by(PointerButton::Primary) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
-            self.sidebar(ui, all.with_max_x(SIDE));
+            let mut behind = part(ui, all);
+            if self.settings.as_ref().is_some_and(Settings::covered) {
+                // The keyboard shouldn't get to what's behind something else, but it looks the same.
+                behind.disable();
+                behind.set_opacity(ui.opacity());
+            }
+            self.sidebar(&behind, all.with_max_x(SIDE));
             let Some(section) = self.settings.as_ref().map(|s| s.section) else { return };
             let gone = motion::run(&ctx, turned(), motion::SMOOTH).map_or(1.0, |at| motion::ease(at / motion::SMOOTH));
             let room = Rect::from_min_max(pos2(SIDE, 0.0), all.max);
-            let mut page = part(ui, room);
+            let mut page = part(&behind, room);
             page.multiply_opacity(gone);
             let inner = room.shrink2(vec2(EDGE, 18.0));
             // How things really are, without what's hidden left out.
@@ -124,8 +146,8 @@ impl App {
                 Section::About => self.about(&page, inner, &state),
             }
             let escape = ctx.input(|i| i.key_pressed(Key::Escape));
-            let back = escape && self.step_back();
-            if icon_button(ui, pos2(all.right() - 28.0, 28.0), 30.0, Icon::Cross, "Close").clicked() || escape && !back {
+            let back = escape && self.step_back(&ctx);
+            if icon_button(&behind, pos2(all.right() - 28.0, 28.0), 30.0, Icon::Cross, "Close").clicked() || escape && !back {
                 self.close();
             }
             self.over(ui, inner, &state);
@@ -133,8 +155,9 @@ impl App {
     }
 
     /// Escape closes what's open on a page first. False if there was nothing.
-    fn step_back(&mut self) -> bool {
+    fn step_back(&mut self, ctx: &egui::Context) -> bool {
         let Some(settings) = &mut self.settings else { return false };
+        settings.give_back(ctx);
         let was = settings.over.take().is_some() | settings.listening.take().is_some() | std::mem::take(&mut settings.sure);
         if was {
             self.ask_for_keys();
@@ -249,9 +272,10 @@ impl App {
                     continue;
                 }
                 let id = Id::unique(("device", one.id.as_str()));
-                if device(&rows, rect, id, &state.face(one), input, one, at > 0) {
+                let answer = device(&rows, rect, id, &state.face(one), input, one, at > 0);
+                if answer.clicked() {
                     let text = one.called.clone().unwrap_or_default();
-                    self.show_over(ui.ctx(), Over::Device { id: one.id.clone(), input, text, row: rect });
+                    self.show_over(ui.ctx(), Over::Device { id: one.id.clone(), input, text, row: rect }, &answer);
                 }
                 self.reveal(ui.ctx(), which, area, at, DEVICE, &[id]);
             }
@@ -297,13 +321,14 @@ impl App {
         let tip = pos2(rect.right() - if side == 0 { 36.0 } else { 20.0 }, rect.center().y);
         paint::line(painter, &[tip + vec2(-4.0, -2.0), tip + vec2(0.0, 2.0), tip + vec2(4.0, -2.0)], false, 1.6, QUIET.lerp_to_gamma(TEXT, lit));
         if answer.clicked() {
-            self.show_over(ui.ctx(), Over::Favourite(side));
+            self.show_over(ui.ctx(), Over::Favourite(side), &answer);
         }
     }
 
-    fn show_over(&mut self, ctx: &egui::Context, what: Over) {
+    fn show_over(&mut self, ctx: &egui::Context, what: Over, by: &egui::Response) {
         if let Some(settings) = &mut self.settings {
-            settings.over = Some(what);
+            (settings.over, settings.fresh) = (Some(what), true);
+            settings.opener = (!by.clicked_by(PointerButton::Primary)).then_some(by.id);
             ctx.memory_mut(|m| m.stop_text_input());
             motion::begin(ctx, over());
         }
@@ -311,16 +336,22 @@ impl App {
 
     /// What's open over the page. A click beside it closes it.
     fn over(&mut self, ui: &mut egui::Ui, room: Rect, state: &State) {
-        let Some(mut what) = self.settings.as_mut().and_then(|s| s.over.take()) else { return };
         let ctx = ui.ctx().clone();
+        let Some(settings) = &mut self.settings else { return };
+        let Some(mut what) = settings.over.take() else { return };
+        let fresh = std::mem::take(&mut settings.fresh);
+        // Whoever uses the keyboard goes on in there. Only once it's drawn, or the key that opened it would count there as well.
+        let enter = fresh && settings.opener.is_some();
+        let goes_on = |id: Id| if enter { ctx.memory_mut(|m| m.request_focus(id)) };
         let there = motion::run(&ctx, over(), motion::QUICK).map_or(1.0, |at| motion::ease(at / motion::QUICK));
-        if ui.interact(Rect::from_min_size(Pos2::ZERO, SETTINGS), Id::unique("beside"), Sense::click_and_drag()).clicked() {
+        if ui.interact(Rect::from_min_size(Pos2::ZERO, SETTINGS), Id::unique("beside"), Sense::CLICK | Sense::DRAG).clicked() {
+            settings.opener = None;
             return;
         }
         let wide = (room.width() - 10.0) / 2.0;
         let sheet = |ui: &egui::Ui, rect: Rect| {
             // Whatever is between its parts is still on it.
-            ui.interact(rect, Id::unique("on it"), Sense::click_and_drag());
+            ui.interact(rect, Id::unique("on it"), Sense::CLICK | Sense::DRAG);
             ui.painter().add(look::SHADOW.as_shape(rect, round(13.0)));
             ui.painter().rect(rect, round(13.0), Color32::from_rgb(0x26, 0x29, 0x2C), Stroke::new(1.0, white(28)), StrokeKind::Inside);
         };
@@ -329,25 +360,40 @@ impl App {
             Over::Favourite(side) => {
                 let all: Vec<&Output> = state.choices(false).into_iter().filter(|o| !o.off).collect();
                 let top = room.top() + 45.0 + 23.0 + 76.0 + 6.0;
-                let fits = ((room.bottom() - top) / OPTION) as usize;
-                let all = &all[..all.len().min(fits)];
+                let rows = all.len().clamp(1, ((room.bottom() - top) / OPTION) as usize);
                 let left = room.left() + if *side == 1 { wide + 10.0 } else { 0.0 };
-                let rect = Rect::from_min_size(pos2(left, top - 6.0 * (1.0 - there)), vec2(wide, 2.0 * AROUND + OPTION * all.len().max(1) as f32));
+                let rect = Rect::from_min_size(pos2(left, top - 6.0 * (1.0 - there)), vec2(wide, 2.0 * AROUND + OPTION * rows as f32));
                 sheet(&ui, rect);
                 if all.is_empty() {
                     write_mid(ui.painter(), rect.center(), "No output", medium(13.5), wide, QUIET);
                 }
                 let on = self.reader.kept.lock().unwrap().switch[*side].as_ref().and_then(|half| half.find(&state.outputs)).map(|o| o.id.clone());
+                let at = all.iter().position(|o| on.as_ref() == Some(&o.id)).unwrap_or(0);
+                if fresh {
+                    // The one it is now is in view, with as many over it as under it.
+                    self.scroll[3] = OPTION * at.saturating_sub(rows / 2).min(all.len().saturating_sub(rows)) as f32;
+                    motion::jump(&ctx, scrolled(3), self.scroll[3]);
+                }
+                let list = rect.shrink(AROUND);
+                let scroll = self.roll(&ui, 3, rect.expand2(vec2(2.0, 0.0)), list, OPTION * all.len() as f32, OPTION, list);
+                ui.set_clip_rect(list.intersect(ui.clip_rect()));
                 let mut chosen = None;
                 for (at, one) in all.iter().enumerate() {
-                    let row = Rect::from_min_size(rect.min + vec2(AROUND, AROUND + at as f32 * OPTION), vec2(wide - 2.0 * AROUND, OPTION));
+                    if self.far(3, at, OPTION, scroll, list) {
+                        continue;
+                    }
+                    let row = Rect::from_min_size(list.min + vec2(0.0, motion::near(&ctx, at as f32 * OPTION - scroll)), vec2(list.width(), OPTION));
                     if choice(&ui, row, &one.id, &state.face(one), false, on.as_ref() == Some(&one.id), false) {
                         chosen = Some(*one);
                     }
+                    self.reveal(&ctx, 3, list, at, OPTION, &[Id::unique(("choice", one.id.as_str()))]);
+                }
+                if let Some(one) = all.get(at) {
+                    goes_on(Id::unique(("choice", one.id.as_str())));
                 }
                 if let Some(one) = chosen {
                     self.reader.kept.lock().unwrap().put(*side, one);
-                    self.reader.save();
+                    self.save();
                 }
                 chosen.is_some()
             }
@@ -358,11 +404,15 @@ impl App {
                 let top = if below + high < SETTINGS.y - 12.0 { below } else { (row.top() - 6.0 - high).max(12.0) };
                 let rect = Rect::from_min_size(pos2(row.left(), top), vec2(wide, high));
                 sheet(&ui, rect);
-                self.edit_device(&mut ui, rect, state, one, *input, text)
+                let done = self.edit_device(&mut ui, rect, state, one, *input, text);
+                goes_on(name_box());
+                done
             }
         };
-        if let Some(settings) = self.settings.as_mut().filter(|_| !done) {
-            settings.over = Some(what);
+        match &mut self.settings {
+            Some(settings) if done => settings.give_back(&ctx),
+            Some(settings) => settings.over = Some(what),
+            None => {}
         }
     }
 
@@ -597,15 +647,21 @@ impl App {
         let ctx = ui.ctx();
         let Some((listening, wrong)) = self.settings.as_ref().map(|s| (s.listening == Some(which), s.wrong)) else { return };
         let set = self.prefs.keys[which];
-        let tail = if listening || set.is_some() { Tail::Nothing } else { Tail::Value("Off") };
+        let (says, ink) = match set {
+            _ if listening && wrong => ("Hold two of Ctrl, Alt and Shift".into(), WARM),
+            _ if listening => ("Press the keys".into(), TEXT),
+            Some((held, key)) if self.taken[which] => (format!("{} is taken", keys::says(held, key)), WARM),
+            Some((held, key)) => (keys::says(held, key), TEXT),
+            None => ("Off".into(), QUIET),
+        };
+        let tail = if listening || set.is_some() { Tail::Own(&says) } else { Tail::Value(&says) };
         let pressed = item(ui, rect, &Item { pic, colour, words, tail, below: which > 0 }).clicked();
         let right = rect.right_center() - vec2(13.0, 0.0);
         if listening {
-            let (says, ink) = if wrong { ("Hold two of Ctrl, Alt and Shift", WARM) } else { ("Press the keys", TEXT) };
-            let wide = layout(ui.painter(), says, bold(12.5), 300.0, ink).size().x + 22.0;
+            let wide = layout(ui.painter(), &says, bold(12.5), 300.0, ink).size().x + 22.0;
             let pill = Rect::from_min_max(right - vec2(wide, 14.0), right + vec2(0.0, 14.0));
             ui.painter().rect(pill, round(8.0), BLUE.gamma_multiply(0.22), Stroke::new(1.0, BLUE), StrokeKind::Inside);
-            write_mid(ui.painter(), pill.center(), says, bold(12.5), wide, ink);
+            write_mid(ui.painter(), pill.center(), &says, bold(12.5), wide, ink);
             match heard(ctx) {
                 Some((held, key)) if keys::allowed(held, key) => {
                     // No two do the same.
@@ -622,8 +678,7 @@ impl App {
                 }
                 None => {}
             }
-        } else if let Some((held, key)) = set {
-            let (says, ink) = if self.taken[which] { (format!("{} is taken", keys::says(held, key)), WARM) } else { (keys::says(held, key), TEXT) };
+        } else if set.is_some() {
             write_to(ui.painter(), right - vec2(28.0, 0.0), &says, medium(13.5), 260.0, ink);
             if icon_button(ui, right - vec2(9.0, 0.0), 26.0, Icon::Cross, &format!("No shortcut: {words}")).clicked() {
                 self.prefs.keys[which] = None;
@@ -697,11 +752,11 @@ fn heard(ctx: &egui::Context) -> Keys {
     })
 }
 
-/// An output or a microphone in its column. True if it was pressed.
-fn device(ui: &egui::Ui, rect: Rect, id: Id, face: &Face, input: bool, one: &Output, below: bool) -> bool {
+/// An output or a microphone in its column.
+fn device(ui: &egui::Ui, rect: Rect, id: Id, face: &Face, input: bool, one: &Output, below: bool) -> egui::Response {
     let answer = press(ui, rect, id, &format!("{} {}", face.name, face.under));
     if !in_view(ui, rect) {
-        return answer.clicked();
+        return answer;
     }
     let painter = ui.painter();
     if below {
@@ -718,7 +773,7 @@ fn device(ui: &egui::Ui, rect: Rect, id: Id, face: &Face, input: bool, one: &Out
     let start = rect.left() + 50.0;
     let name = write(painter, pos2(start, rect.center().y), &face.name, medium(14.0), (end.x - 24.0 - start) * 0.6, TEXT.gamma_multiply(there));
     write_to(painter, end - vec2(24.0, 0.0), &face.under, medium(12.0), end.x - 24.0 - name.right() - 10.0, QUIET.gamma_multiply(there));
-    answer.clicked()
+    answer
 }
 
 /// A program with its logo, dimmed when it's kept out of the popup. True if it was pressed.

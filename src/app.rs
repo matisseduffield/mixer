@@ -47,6 +47,8 @@ const CHOICES: usize = 6;
 const LOGO: f32 = 25.0;
 /// How long the focus may be gone right after opening. The second click of a double one on the bar takes it.
 const SETTLES: Duration = Duration::from_millis(500);
+/// How long until settings that couldn't be opened are tried again.
+const AGAIN: Duration = Duration::from_secs(60);
 /// Half as wide as the round thing on a slider.
 const KNOB: f32 = 7.5;
 /// The sliders' own blue is a little lighter than the one on buttons.
@@ -83,8 +85,9 @@ pub struct App {
     page: Page,
     /// The rows as they were when the popup opened. They're kept up to date, but none comes or goes under the pointer.
     rows: Vec<Row>,
-    /// How far the rows of the page are scrolled, those of the list under the buttons, and the microphones in the settings.
-    scroll: [f32; 3],
+    /// How far the rows of the page are scrolled, those of the list under the buttons, the microphones in the settings, and what's open
+    /// over those.
+    scroll: [f32; 4],
     /// What had the keyboard's focus in the last frame.
     focus: Option<Id>,
     /// How high the popup can be, in the screen's own dots, and in points as of this frame.
@@ -111,7 +114,13 @@ pub struct App {
     opened: Instant,
     had_focus: bool,
     size: Vec2,
+    /// How much smaller everything is than it should be, as the settings wouldn't fit otherwise. Usually 1.
+    fitted: f32,
+    /// Tests have a screen of their own.
+    room: fn(Window) -> Option<(i32, i32)>,
     updates: renew::Updates,
+    /// When the settings are tried again, if they couldn't be opened.
+    again: Instant,
     /// What would have been heard.
     #[cfg(test)]
     rung: Vec<Chime>,
@@ -172,7 +181,7 @@ impl App {
             events,
             page: Page::Main,
             rows: Vec::new(),
-            scroll: [0.0; 3],
+            scroll: [0.0; 4],
             focus: None,
             free: i32::MAX,
             tall: f32::INFINITY,
@@ -191,6 +200,9 @@ impl App {
             opened: Instant::now(),
             had_focus: false,
             size: Vec2::ZERO,
+            fitted: 1.0,
+            room: Window::room,
+            again: Instant::now() + AGAIN,
             #[cfg(test)]
             rung: Vec::new(),
         };
@@ -229,7 +241,7 @@ impl App {
                         std::mem::replace(&mut kept.anchor, here) != here
                     };
                     if moved {
-                        self.reader.save();
+                        self.save();
                     }
                 }
                 Event::Shown => {
@@ -283,8 +295,8 @@ impl App {
             let kept = self.reader.kept.lock().unwrap();
             let state = self.reader.state.lock().unwrap();
             let sides = [0, 1].map(|side| kept.switch[side].as_ref().and_then(|half| half.find(&state.outputs)).map(|o| o.id.clone()));
-            let side = usize::from(sides[0].is_some() && sides[0] == state.current);
-            sides[side].clone()
+            // The first that's there and isn't in use. If neither is in use, that's the first favourite.
+            sides.into_iter().flatten().find(|id| Some(id) != state.current.as_ref())
         };
         if let Some(to) = to {
             self.choose(to);
@@ -337,10 +349,51 @@ impl App {
         state
     }
 
+    /// What was said about an output goes along when that's plugged in elsewhere. What's kept already has it.
+    fn carry(&mut self) {
+        let moved = std::mem::take(&mut self.reader.kept.lock().unwrap().moved);
+        moved.iter().for_each(|(from, to)| self.prefs.carry(from, to));
+    }
+
+    /// Another try with settings that another program had open. What they say counts from now on.
+    fn read_late(&mut self) -> bool {
+        self.again = Instant::now() + AGAIN;
+        let late = self.reader.read_late();
+        if late {
+            self.prefs = self.reader.prefs();
+            platform::set_anchor(self.reader.kept.lock().unwrap().anchor);
+            self.ask_for_keys();
+            motion::settle(!self.prefs.moving);
+        }
+        late
+    }
+
+    /// Settings that couldn't be opened are tried again every minute.
+    fn try_again(&mut self, ctx: &egui::Context) {
+        if !self.reader.unread() {
+            return;
+        }
+        if self.again <= Instant::now() && self.read_late() {
+            self.reader.save();
+        } else {
+            ctx.request_repaint_after(self.again.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    /// Writes down what's kept. If the file couldn't be opened before, what's in there comes first.
+    fn save(&mut self) {
+        self.read_late();
+        self.reader.save();
+    }
+
     /// After changing them: they're written down, and everybody who goes by them hears it.
     fn keep_prefs(&mut self) {
-        self.reader.kept.lock().unwrap().prefs = self.prefs.clone();
-        self.reader.save();
+        {
+            let mut kept = self.reader.kept.lock().unwrap();
+            kept.moved.drain(..).for_each(|(from, to)| self.prefs.carry(&from, &to));
+            kept.prefs = self.prefs.clone();
+        }
+        self.save();
         self.reader.tell_rules();
         self.ask_for_keys();
         motion::settle(!self.prefs.moving);
@@ -403,7 +456,9 @@ impl App {
     /// Where a list is that may be longer than what's in view of it. The wheel moves it over `zone`.
     fn roll(&mut self, ui: &egui::Ui, which: usize, sheet: Rect, list: Rect, all: f32, each: f32, zone: Rect) -> f32 {
         let more = (all - list.height()).max(0.0);
-        if more > 0.0 && ui.rect_contains_pointer(zone) {
+        // What's behind something else stays where it is.
+        let behind = which != 3 && self.settings.as_ref().is_some_and(settings::Settings::covered);
+        if more > 0.0 && !behind && ui.rect_contains_pointer(zone) {
             self.scroll[which] -= notches(ui.ctx()) * each;
         }
         self.scroll[which] = self.scroll[which].clamp(0.0, more);
@@ -442,15 +497,32 @@ impl App {
         }
     }
 
+    /// On a low screen all of the settings are drawn smaller, or their lower part would be out of reach. False if this frame is still
+    /// the size it was.
+    fn fit(&mut self, ctx: &egui::Context) -> bool {
+        let dots = settings::SETTINGS * ctx.pixels_per_point() / self.fitted;
+        let room = if self.settings.is_some() { (self.room)(self.window) } else { None };
+        let fitted = room.map_or(1.0, |(wide, high)| (wide as f32 / dots.x).min(high as f32 / dots.y).min(1.0));
+        if (fitted - self.fitted).abs() < 0.001 {
+            return true;
+        }
+        ctx.set_zoom_factor(ctx.zoom_factor() / self.fitted * fitted);
+        self.fitted = fitted;
+        false
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         notice::drawn(&ctx);
+        self.carry();
+        let fits = self.fit(&ctx);
         if self.settings.is_some() {
             self.draw_settings(ui);
-            if self.settings.is_some() {
+            if self.settings.is_some() && fits {
                 let size = (settings::SETTINGS * ctx.pixels_per_point()).round();
                 self.window.centre((size.x as i32, size.y as i32));
             }
+            self.focus = ctx.memory(|m| m.focused());
             return;
         }
         let state = self.state();
@@ -547,7 +619,7 @@ impl App {
             self.size = size;
             ctx.request_repaint();
         }
-        if !self.waiting {
+        if !self.waiting && fits {
             self.window.place(Some((size.x as i32, size.y as i32)));
         }
     }
@@ -758,6 +830,7 @@ impl App {
             && option(ui, row(0), "update", &words, BLUE, Tile::Get)
         {
             self.updates.get();
+            platform::left_menu();
             self.turn_to(&ui.ctx().clone(), Page::News);
             return;
         }
@@ -785,6 +858,7 @@ impl eframe::App for App {
             return;
         }
         self.take_events(ctx);
+        self.try_again(ctx);
         notice::tend(&self.updates, NAME, true);
     }
 

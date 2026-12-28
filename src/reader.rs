@@ -42,7 +42,7 @@ impl Reader {
 
     pub fn tell_rules(&self) {
         let prefs = self.prefs();
-        self.ask(Ask::Rules(Rules { stays: prefs.stays, calls_along: prefs.calls_along }));
+        self.ask(Ask::Rules(Rules { stays: prefs.stays, calls_along: prefs.calls_along, hidden: prefs.hidden.into_keys().collect() }));
     }
 
     pub fn prefs(&self) -> Prefs {
@@ -51,6 +51,30 @@ impl Reader {
 
     pub fn ask(&self, ask: Ask) {
         let _ = self.ask.send(ask);
+    }
+
+    /// Another try with the file, if that couldn't be opened before. True if it's read now, and everything in it counts from then on.
+    pub fn read_late(&self) -> bool {
+        // Not while a new version has the file to itself.
+        if platform::is_aside() {
+            return false;
+        }
+        let calls = {
+            let mut kept = self.kept.lock().unwrap();
+            if !kept.read_late(&self.file) {
+                return false;
+            }
+            // What was plugged in elsewhere, as in `take`.
+            kept.fill(&self.state.lock().unwrap());
+            kept.calls.clone()
+        };
+        self.ask(Ask::Calls(calls));
+        self.tell_rules();
+        true
+    }
+
+    pub fn unread(&self) -> bool {
+        self.kept.lock().unwrap().unread
     }
 
     /// After changing what's kept: it's written down, and the icon may have another drawing now.

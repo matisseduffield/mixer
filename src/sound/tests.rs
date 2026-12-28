@@ -11,7 +11,10 @@ use windows_core::Ref;
 
 struct Program {
     output: &'static str,
+    /// Its file: whole, the way sessions have it, or only what it's called.
     name: &'static str,
+    /// 0 is nobody knows.
+    process: u32,
     state: AudioSessionState,
     /// Begins to play at the moment that somebody starts to listen.
     eager: bool,
@@ -36,6 +39,8 @@ struct World {
     whole: f32,
     /// How loud the microphones are, whether they're muted, and how many listen to that.
     talk: (f32, bool, usize),
+    /// Those that are muted.
+    silent: BTreeSet<String>,
     /// Won't change the output for this one.
     refuses: Option<ERole>,
     /// Says yes, and does nothing.
@@ -123,7 +128,7 @@ impl IMMDevice_Impl for Device_Impl {
         if off {
             return Err(E_FAIL.into());
         }
-        let made: IUnknown = if unsafe { *what } == IAudioEndpointVolume::IID { IAudioEndpointVolume::from(Loud(age, world(|w| w.mics.contains(&self.0.as_str())))).into() } else { IAudioSessionManager2::from(Manager(self.0.clone(), age)).into() };
+        let made: IUnknown = if unsafe { *what } == IAudioEndpointVolume::IID { IAudioEndpointVolume::from(Loud(age, world(|w| w.mics.contains(&self.0.as_str())), self.0.clone())).into() } else { IAudioSessionManager2::from(Manager(self.0.clone(), age)).into() };
         unsafe { made.query(what, to).ok() }
     }
     fn OpenPropertyStore(&self, _: STGM) -> Result<IPropertyStore> {
@@ -229,10 +234,12 @@ impl IAudioSessionControl2_Impl for Control_Impl {
     }
     fn GetSessionInstanceIdentifier(&self) -> Result<PWSTR> {
         let program = self.0.borrow();
-        Ok(given(&format!(r"{{{}}}|\Device\Nowhere\{}%b{{0}}|1%b7", program.output, program.name)))
+        let folder = if program.name.starts_with('\\') { "" } else { r"\Device\Nowhere\" };
+        Ok(given(&format!("{{{}}}|{folder}{}%b{{0}}|1%b7", program.output, program.name)))
     }
     fn GetProcessId(&self) -> Result<u32> {
-        no()
+        let process = self.0.borrow().process;
+        if process == 0 { no() } else { Ok(process) }
     }
     fn IsSystemSoundsSession(&self) -> HRESULT {
         S_FALSE
@@ -277,7 +284,7 @@ impl IAudioMeterInformation_Impl for Control_Impl {
 }
 
 #[implement(IAudioEndpointVolume)]
-struct Loud(u32, bool);
+struct Loud(u32, bool, String);
 
 impl IAudioEndpointVolume_Impl for Loud_Impl {
     fn RegisterControlChangeNotify(&self, _: Ref<IAudioEndpointVolumeCallback>) -> Result<()> {
@@ -322,12 +329,15 @@ impl IAudioEndpointVolume_Impl for Loud_Impl {
         if !self.1 {
             return no();
         }
-        world(|w| w.talk.1 = on.as_bool());
+        world(|w| {
+            w.talk.1 = on.as_bool();
+            if on.as_bool() { w.silent.insert(self.2.clone()) } else { w.silent.remove(&self.2) }
+        });
         Ok(())
     }
     fn GetMute(&self) -> Result<BOOL> {
         alive(self.0)?;
-        Ok((self.1 && world(|w| w.talk.1)).into())
+        Ok((self.1 && world(|w| w.silent.contains(&self.2))).into())
     }
     fn GetVolumeStepInfo(&self, _: *mut u32, _: *mut u32) -> Result<()> {
         no()
@@ -377,9 +387,25 @@ impl IPolicyConfig_Impl for Policy_Impl {
 }
 
 fn plays(output: &'static str, name: &'static str) -> Rc<RefCell<Program>> {
-    let program = Rc::new(RefCell::new(Program { output, name, state: AudioSessionStateActive, eager: false, volume: 0.5, muted: false, peak: 0.0, ears: 0 }));
+    let program = Rc::new(RefCell::new(Program { output, name, process: 0, state: AudioSessionStateActive, eager: false, volume: 0.5, muted: false, peak: 0.0, ears: 0 }));
     world(|w| w.programs.push(program.clone()));
     program
+}
+
+/// A file the way sessions have it: `C:\...` as `\Device\HarddiskVolume3\...`.
+fn on_a_device(path: &std::path::Path) -> &'static str {
+    let path = path.to_str().unwrap();
+    let mut to = [0u16; 512];
+    assert_ne!(unsafe { QueryDosDeviceW(PCWSTR(wide(&path[..2]).as_ptr()), Some(&mut to)) }, 0);
+    let device = String::from_utf16_lossy(to.split(|c| *c == 0).next().unwrap());
+    format!("{device}{}", &path[2..]).leak()
+}
+
+/// An empty folder for one test.
+fn folder(what: &str) -> std::path::PathBuf {
+    let folder = std::env::temp_dir().join(format!("mixer-{what}-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
 }
 
 type Changed = Box<dyn Fn(&BTreeMap<String, String>)>;
@@ -416,6 +442,10 @@ impl Scene {
     fn ask(&mut self, ask: Ask) {
         self.ask.send(ask).unwrap();
         self.desk.turn();
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.shown.lock().unwrap().apps.iter().map(|app| app.key.clone()).collect()
     }
 
     fn volume(&self) -> u8 {
@@ -636,6 +666,19 @@ fn calls_go_back_to_where_they_were_also_after_that_was_unplugged() {
 }
 
 #[test]
+fn where_calls_went_counts_also_when_that_was_read_late() {
+    let (mut sound, ..) = sound();
+    sound.look();
+    assert!(sound.choose("headset"));
+    let late = |at: &str, to: &str| Ask::Calls([(at.to_owned(), to.to_owned())].into());
+    sound.act(&late("gaming", "chat"));
+    // What it knows itself is newer.
+    sound.act(&late("gaming", "headset"));
+    assert!(sound.choose("gaming"));
+    assert_eq!(world(|w| w.chosen.clone()), ["gaming", "gaming", "chat"]);
+}
+
+#[test]
 fn a_switch_that_fails_halfway_leaves_everything_as_it_was() {
     let (mut sound, ..) = sound();
     sound.look();
@@ -787,4 +830,151 @@ fn the_small_sounds_are_whole_and_soft_at_both_ends() {
         assert!(dots.windows(2).all(|d| (i32::from(d[0]) - i32::from(d[1])).abs() < 1500), "{chime:?}");
     }
     assert!(is_this(&std::env::current_exe().unwrap().to_string_lossy().to_uppercase()));
+}
+
+#[test]
+fn no_copy_of_mixer_is_in_its_own_list_whatever_it_is_called() {
+    // Read once, however often it's looked at. What the real one says about itself is in tests/mix.rs.
+    let folder = folder("copies");
+    let copy = on_a_device(&folder.join("Something else.exe"));
+    // Somebody else's, which says nothing about itself.
+    let other = folder.join("Mixer.exe");
+    std::fs::write(&other, "not Mixer").unwrap();
+    // Even while it makes one of its small sounds.
+    plays("gaming", copy);
+    plays("gaming", on_a_device(&std::env::current_exe().unwrap()));
+    plays("gaming", on_a_device(&other));
+    let mut s = scene();
+    s.desk.sound.mixers.insert(copy.to_owned(), true);
+    s.ask(Ask::Look);
+    assert_eq!(s.names(), ["mixer.exe"]);
+    std::fs::remove_dir_all(folder).unwrap();
+    // Those from before they said where they're from, and others that are called nearly the same.
+    let home = "https://github.com/matisseduffield/mixer";
+    for (says, ours) in [
+        ([home, "Anything", "", "", "", ""], true),
+        (["", "Mixer", "Mixer", "Mixer.exe", "", "0.3.2"], true),
+        (["", "MixerTest", "MixerTest", "MixerTest.exe", "", "0.3.2"], true),
+        (["", "Mixer", "Mixer", "Mixer.exe", "Somebody", "0.3.2"], false),
+        (["", "Mixer", "Mixer", "Mixer.exe", "", "6.1.0"], false),
+        (["", "Mixer", "Mixes music", "Mixer.exe", "", "0.3.2"], false),
+        (["", "MixerBoard", "MixerBoard", "board.exe", "", "0.3.2"], false),
+        ([""; 6], false),
+    ] {
+        assert_eq!(says_mixer(says), ours, "{says:?}");
+    }
+}
+
+#[test]
+fn a_program_that_is_no_longer_there_goes_but_nothing_alive_does() {
+    let folder = folder("gone");
+    let file = |name: &str| folder.join(name);
+    std::fs::write(file("closed.exe"), "").unwrap();
+    // One that runs under a new name since an update of it, and is paused.
+    let system = std::path::Path::new(&std::env::var("SystemRoot").unwrap()).join("System32").join("cmd.exe");
+    std::fs::copy(system, file("renamed.exe")).unwrap();
+    let mut runs = std::process::Command::new(file("renamed.exe")).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+    std::fs::rename(file("renamed.exe"), file("renamed.old")).unwrap();
+    let quiet = |path: &'static str, process: u32| {
+        let program = plays("gaming", path);
+        (program.borrow_mut().state, program.borrow_mut().process) = (AudioSessionStateInactive, process);
+        program
+    };
+    quiet(on_a_device(&file("closed.exe")), 0);
+    quiet(on_a_device(&file("deleted.exe")), 0);
+    // Its number belongs to another program by now.
+    quiet(on_a_device(&file("deleted long ago.exe")), std::process::id());
+    let renamed = quiet(on_a_device(&file("renamed.exe")), runs.id());
+    // On a network, or on a disk without a letter.
+    quiet(r"\Device\Mup\server\music\far.exe", 0);
+    let plays = plays("gaming", on_a_device(&file("plays.exe")));
+    let mut s = scene();
+    let names = |s: &Scene| {
+        let mut names: Vec<String> = s.desk.sound.sessions.values().map(|session| mix::key(&session.stream.path)).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&s), ["closed.exe", "far.exe", "plays.exe", "renamed.exe"]);
+    // Gone while it was in the list.
+    drop(runs.stdin.take());
+    runs.wait().unwrap();
+    plays.borrow_mut().state = AudioSessionStateInactive;
+    s.ask(Ask::Look);
+    assert_eq!(names(&s), ["closed.exe", "far.exe"]);
+    assert_eq!((renamed.borrow().ears, plays.borrow().ears), (0, 0), "nobody listens to what's gone");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_muted_program_stays_muted_on_the_next_output() {
+    let old = plays("gaming", "music.exe");
+    let mut s = scene();
+    // It follows to another output, where Windows has its own idea of it.
+    let follows = |s: &mut Scene, from: &Rc<RefCell<Program>>, to: &'static str, muted: bool| {
+        from.borrow_mut().state = AudioSessionStateExpired;
+        let new = plays(to, "music.exe");
+        new.borrow_mut().muted = muted;
+        s.ask(Ask::Look);
+        new
+    };
+    s.ask(Ask::Mute("music.exe".into(), true));
+    let new = follows(&mut s, &old, "speakers", false);
+    assert!(new.borrow().muted && s.shown.lock().unwrap().apps[0].muted);
+    // It was muted on the first one, and that shouldn't come back later.
+    s.ask(Ask::Mute("music.exe".into(), false));
+    let new = follows(&mut s, &new, "gaming", true);
+    assert!(!new.borrow().muted);
+    // Whoever does it in Windows' own mixer means it, and then Windows decides about the rest as well.
+    s.ask(Ask::Mute("music.exe".into(), true));
+    new.borrow_mut().muted = false;
+    s.ask(Ask::Look);
+    let new = follows(&mut s, &new, "headset", false);
+    assert!(!new.borrow().muted);
+}
+
+#[test]
+fn a_program_that_is_kept_out_does_not_empty_the_list() {
+    plays("gaming", "wallpaper.exe");
+    let music = plays("gaming", "music.exe");
+    music.borrow_mut().state = AudioSessionStateInactive;
+    let mut s = scene();
+    assert_eq!(s.names(), ["wallpaper.exe"]);
+    // It's still told about, as the settings show it, but what could play is there as well.
+    s.ask(Ask::Rules(Rules { hidden: ["wallpaper.exe".to_owned()].into(), ..Default::default() }));
+    assert_eq!(s.names(), ["wallpaper.exe", "music.exe"]);
+    // As long as nothing else plays.
+    plays("gaming", "game.exe");
+    s.ask(Ask::Look);
+    assert_eq!(s.names(), ["game.exe", "wallpaper.exe"]);
+}
+
+#[test]
+fn muted_is_only_said_when_calls_hear_nothing_either() {
+    // Windows gives calls a microphone of their own with some headsets.
+    world(|w| (w.mics, w.mic) = (vec!["desk", "boom"], ["desk", "desk", "boom"].map(Into::into)));
+    let mut s = scene();
+    let muted = |s: &Scene| s.shown.lock().unwrap().talk.muted;
+    let silent = || world(|w| w.silent.iter().cloned().collect::<Vec<_>>());
+    s.ask(Ask::TalkMute(true));
+    assert_eq!((silent(), muted(&s)), (vec!["boom".to_owned(), "desk".to_owned()], true));
+    // The headset has a button for it.
+    world(|w| w.silent.remove("boom"));
+    s.ask(Ask::Look);
+    assert!(!muted(&s));
+    s.ask(Ask::TalkMute(false));
+    assert!(silent().is_empty() && !muted(&s));
+    // Both are listened to, and once it's one again only that.
+    assert_eq!(world(|w| w.talk.2), 2);
+    s.ask(Ask::Input("desk".into()));
+    assert_eq!(world(|w| w.talk.2), 1);
+}
+
+#[test]
+fn a_mute_right_after_another_microphone_is_for_that_one() {
+    world(|w| (w.mics, w.mic, w.talk) = (vec!["desk", "boom"], ["desk"; 3].map(Into::into), (0.9, false, 0)));
+    let mut s = scene();
+    // Both were asked for while it was busy, so it only looks after the last.
+    s.ask.send(Ask::Input("boom".into())).unwrap();
+    s.ask(Ask::TalkMute(true));
+    assert_eq!(world(|w| w.silent.iter().cloned().collect::<Vec<_>>()), ["boom"]);
 }

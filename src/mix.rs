@@ -1,6 +1,7 @@
 //! What there is to show: the outputs, and one row for each program that makes sound.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Which drawing an output has, and what it's called on the switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +47,8 @@ pub struct Output {
     pub id: String,
     /// Short enough to read in a row.
     pub name: String,
+    /// All of what Windows calls it.
+    pub full: String,
     pub kind: Kind,
     /// Made by another program, such as SteelSeries Sonar, and passed on from there.
     pub made_up: bool,
@@ -61,7 +64,7 @@ pub struct Output {
 
 impl Output {
     pub fn new(id: &str, name: &str, kind: Kind) -> Self {
-        Self { id: id.into(), name: name.into(), kind, made_up: false, behind: None, off: false, called: None, drawn: None, hidden: false }
+        Self { id: id.into(), name: name.into(), full: String::new(), kind, made_up: false, behind: None, off: false, called: None, drawn: None, hidden: false }
     }
 
     /// Which of SteelSeries Sonar's own it is, such as "Gaming".
@@ -83,11 +86,23 @@ pub struct Face {
     pub under: String,
 }
 
+/// What Windows calls something: what it is, and in the last brackets what it's part of. Both may have brackets of their own, as in
+/// "Digital Audio (S/PDIF) (High Definition Audio Device)".
+fn halves(full: &str) -> Option<(&str, &str)> {
+    let rest = full.strip_suffix(')')?;
+    let mut open = 1;
+    let start = rest.char_indices().rev().find(|(_, c)| {
+        open += i32::from(*c == ')') - i32::from(*c == '(');
+        open == 0
+    });
+    start.and_then(|(at, _)| Some((rest[..at].strip_suffix(' ')?, &rest[at + 1..]))).or_else(|| rest.split_once(" ("))
+}
+
 /// "Headphones (HyperX Cloud Alpha Wireless)" is a HyperX Cloud Alpha Wireless, but "Sonar - Gaming (Sonar Virtual Audio
 /// Device)" is Sonar - Gaming. What Windows calls everything says nothing.
 pub fn short_name(full: &str) -> String {
     const PLAIN: &[&str] = &["headphones", "headset", "speakers", "speaker", "headset earphone", "digital output", "digital audio", "line out", "output", "earphones", "microphone", "microphone array", "headset microphone", "internal microphone", "mic in", "line in"];
-    let Some((what, of)) = full.strip_suffix(')').and_then(|rest| rest.split_once(" (")) else { return full.trim().to_owned() };
+    let Some((what, of)) = halves(full) else { return full.trim().to_owned() };
     // Windows numbers a second one of the same: "Speakers (2- Yeti X)", "1 - LG ULTRAGEAR".
     let plain = |text: &str| {
         let rest = text.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -99,6 +114,14 @@ pub fn short_name(full: &str) -> String {
 pub fn is_made_up(full: &str) -> bool {
     let full = full.to_lowercase();
     ["virtual", "voicemeeter", "vb-audio", "wave link"].iter().any(|word| full.contains(word))
+}
+
+/// Whether that's the name of a chip, on the mainboard or in a plug, and not of a thing on somebody's desk. What only has such a name in
+/// common isn't one thing: a laptop's speakers and its microphone, or whatever is in the sockets of a PC.
+fn is_chip(name: &str) -> bool {
+    const CHIPS: &[&str] = &["realtek", "high definition audio", "hd audio", "conexant", "synaptics", "cirrus", "idt audio", "smart sound", "display audio", "amd audio", "sound blaster", "c-media", "usb audio", "usb pnp"];
+    let name = name.to_lowercase();
+    CHIPS.iter().any(|chip| name.contains(chip))
 }
 
 /// One program's sound on one output. A program can have several.
@@ -190,7 +213,7 @@ impl State {
         if let Some(drawn) = one.drawn {
             return drawn;
         }
-        let headset = one.kind == Kind::Mic && self.outputs.iter().any(|o| o.name == one.name && o.kind == Kind::Headset);
+        let headset = one.kind == Kind::Mic && !is_chip(&one.name) && self.outputs.iter().any(|o| o.name == one.name && o.kind == Kind::Headset);
         if headset { Kind::Headset } else { one.kind }
     }
 
@@ -231,14 +254,22 @@ impl State {
         } else if name == kind.name() {
             String::new()
         } else {
-            kind.name().into()
+            self.apart(one, kind, input).unwrap_or_else(|| kind.name().into())
         };
         Face { kind, name, under }
     }
 
+    /// How it differs from others in its list that are called the same and are the same kind: "Line In" from "Microphone" on one chip.
+    fn apart(&self, one: &Output, kind: Kind, input: bool) -> Option<String> {
+        let (what, of) = halves(&one.full)?;
+        let twins: Vec<_> = self.all(input).iter().filter(|o| o.id != one.id && o.name == one.name && self.kind(o) == kind).filter_map(|o| halves(&o.full)).collect();
+        let differs = if twins.iter().any(|(other, _)| *other == what) { of } else { what };
+        (!twins.is_empty() && differs != one.name).then(|| differs.to_owned())
+    }
+
     /// Microphones such as the Yeti have a socket for headphones, and Windows calls that speakers.
     pub fn is_socket(&self, one: &Output) -> bool {
-        one.kind == Kind::Speakers && self.mics.iter().any(|mic| mic.name == one.name)
+        one.kind == Kind::Speakers && !is_chip(&one.name) && self.mics.iter().any(|mic| mic.name == one.name)
     }
 
     pub fn chosen(&self) -> Option<&Output> {
@@ -282,8 +313,8 @@ pub fn percent(volume: f32) -> u8 {
     (volume.clamp(0.0, 1.0) * 100.0).round() as u8
 }
 
-/// The rows: what plays now, then what did a moment ago. If that's nothing, whatever could play.
-pub fn apps(streams: &[Stream], outputs: &[Output], current: Option<&str>, (now, stays): (u64, u64), name: impl Fn(&str) -> String) -> Vec<App> {
+/// The rows: what plays now, then what did a moment ago. If that's nothing, or only what's `hidden`, whatever could play.
+pub fn apps(streams: &[Stream], outputs: &[Output], current: Option<&str>, (now, stays): (u64, u64), hidden: &BTreeSet<String>, name: impl Fn(&str) -> String) -> Vec<App> {
     let mut keys: Vec<String> = Vec::new();
     for stream in streams {
         let key = key(&stream.path);
@@ -303,7 +334,7 @@ pub fn apps(streams: &[Stream], outputs: &[Output], current: Option<&str>, (now,
         })
         .collect();
     let lately = |(playing, heard, _): &(bool, Option<u64>, App)| *playing || heard.is_some_and(|at| now.saturating_sub(at) <= stays);
-    if rows.iter().any(lately) {
+    if rows.iter().any(|row| lately(row) && !hidden.contains(&row.2.key)) {
         rows.retain(lately);
     }
     rows.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)).then_with(|| a.2.name.to_lowercase().cmp(&b.2.name.to_lowercase())));
