@@ -3,7 +3,7 @@ members = [".", "popup", "renew"]
 
 [package]
 name = "mixer"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 rust-version = "1.95"
 description = "Headset or speakers in one click, and a volume for each app"
