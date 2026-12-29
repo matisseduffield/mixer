@@ -100,6 +100,19 @@ fn a_program_has_one_row_and_its_loudness_is_that_of_where_it_plays() {
 }
 
 #[test]
+fn a_taskbar_that_only_listens_has_no_row() {
+    let smooth = |playing| stream(r"C:\Users\me\Documents\Smooth\Smooth.exe", "gaming", 1.0, playing, Some(5));
+    let mut streams = vec![smooth(true), stream(r"C:\a\Spotify.exe", "gaming", 0.28, true, Some(4))];
+    assert_eq!(rows(&streams, "gaming", 10), [("spotify.exe".into(), 28)]);
+    // By itself it doesn't keep whatever could play from being there.
+    streams[1] = stream(r"C:\a\Spotify.exe", "gaming", 0.28, false, None);
+    assert_eq!(rows(&streams, "gaming", 10), [("spotify.exe".into(), 28)]);
+    assert!(rows(&[smooth(false)], "gaming", 10).is_empty());
+    // Only that file, and not whatever has the word in its name.
+    assert_eq!(rows(&[stream(r"C:\a\Smooth Jazz.exe", "gaming", 0.5, true, Some(1))], "gaming", 10), [("smooth jazz.exe".into(), 50)]);
+}
+
+#[test]
 fn the_switch_fills_itself_with_real_outputs() {
     let mut kept = Kept::default();
     assert!(fill(&mut kept, &outputs()));

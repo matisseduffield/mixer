@@ -13,6 +13,8 @@ pub struct Screen {
     asked: mpsc::Receiver<Ask>,
     time: f64,
     texts: Vec<(String, Rect)>,
+    /// The same, with what's cut off at the sides.
+    whole: Vec<(String, Rect)>,
     /// How big the window was in the last frame. It only gets its next size after that.
     was: Vec2,
     /// Everything drawn, as one box.
@@ -53,7 +55,7 @@ impl Screen {
         let (reader, asked) = Reader::still(file, state);
         let (tell, events) = mpsc::channel();
         let window = Window::of(&eframe::CreationContext::_new_kittest(ctx.clone()));
-        let mut screen = Self { ctx, app: App::with(window, reader, events), tell, asked, time: 0.0, texts: Vec::new(), was: Vec2::ZERO, ink: Rect::NOTHING, delay: Duration::MAX, focused: true, told: None, paper: Paper::default() };
+        let mut screen = Self { ctx, app: App::with(window, reader, events), tell, asked, time: 0.0, texts: Vec::new(), whole: Vec::new(), was: Vec2::ZERO, ink: Rect::NOTHING, delay: Duration::MAX, focused: true, told: None, paper: Paper::default() };
         screen.frame(Vec::new());
         screen
     }
@@ -88,21 +90,24 @@ impl Screen {
         let out = self.ctx.clone().run_ui(input, |ui| self.app.draw(ui));
         self.delay = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
         self.told = out.platform_output.accesskit_update.clone();
-        (self.texts, self.ink) = (Vec::new(), Rect::NOTHING);
-        fn read(shape: &Shape, texts: &mut Vec<(String, Rect)>, ink: &mut Rect) {
+        (self.texts, self.whole, self.ink) = (Vec::new(), Vec::new(), Rect::NOTHING);
+        fn read(shape: &Shape, clip: Rect, texts: &mut Vec<(String, Rect)>, whole: &mut Vec<(String, Rect)>, ink: &mut Rect) {
             match shape {
-                Shape::Vec(all) => all.iter().for_each(|s| read(s, texts, ink)),
+                Shape::Vec(all) => all.iter().for_each(|s| read(s, clip, texts, whole, ink)),
                 Shape::Text(t) if t.galley.text().is_empty() => {}
                 Shape::Text(t) => {
-                    texts.push((t.galley.text().to_owned(), t.visual_bounding_rect()));
-                    *ink = ink.union(t.visual_bounding_rect());
+                    // A name that goes by is only seen in part.
+                    let seen = Rect::from_x_y_ranges(t.visual_bounding_rect().x_range().intersection(clip.x_range()), t.visual_bounding_rect().y_range());
+                    texts.push((t.galley.text().to_owned(), seen));
+                    whole.push((t.galley.text().to_owned(), t.visual_bounding_rect()));
+                    *ink = ink.union(seen);
                 }
                 Shape::Noop => {}
                 other => *ink = ink.union(other.visual_bounding_rect()),
             }
         }
         for shape in &out.shapes {
-            read(&shape.shape, &mut self.texts, &mut self.ink);
+            read(&shape.shape, shape.clip_rect, &mut self.texts, &mut self.whole, &mut self.ink);
         }
         self.paper.take(out.textures_delta, out.shapes);
         assert!(!self.texts.iter().any(|(t, _)| t.contains('🔥')), "two things share an id");
@@ -462,6 +467,49 @@ fn words_stay_inside_and_never_cross() {
 }
 
 #[test]
+fn a_long_name_goes_by_while_it_is_pointed_at() {
+    const LONG: &str = "A very long name for a television in the living room";
+    let mut s = Screen::with(THREE);
+    // What it is comes first there, and its name is under that.
+    s.app.reader.state.lock().unwrap().current = Some("c".into());
+    s.open(false);
+    // Where all of it is, seen or not.
+    let whole = |s: &Screen| s.whole.iter().find(|(text, _)| text == LONG).unwrap().1;
+    let seen = |s: &Screen| s.texts.iter().find(|(text, _)| text == LONG).unwrap().1;
+    let first = whole(&s);
+    assert!((first.left() - seen(&s).left()).abs() < 1.0 && first.right() > seen(&s).right() + 100.0);
+    assert!(s.delay > Duration::from_secs(3600), "it rests while nobody points at it");
+    s.frame(vec![E::PointerMoved(top(false))]);
+    s.wait(0.2);
+    assert_eq!(whole(&s), first, "not at once, or every pointer on its way would set it off");
+    s.wait(2.0);
+    assert!(whole(&s).left() < first.left() - 20.0 && whole(&s).right() > seen(&s).right() + 20.0, "{:?}", whole(&s));
+    s.wait(10.0);
+    assert!((whole(&s).right() - seen(&s).right()).abs() < 1.5, "its end can be read: {:?}", whole(&s));
+    assert!(s.delay > Duration::from_secs(3600), "and there it rests: {:?}", s.delay);
+    s.frame(vec![E::PointerMoved(at(0, 100.0))]);
+    s.wait(0.6);
+    assert_eq!(whole(&s), first);
+    assert!(s.delay > Duration::from_secs(3600));
+    // Another device while it's pointed at begins at the front.
+    s.frame(vec![E::PointerMoved(top(false))]);
+    s.wait(12.0);
+    s.app.reader.state.lock().unwrap().outputs[1].name = LONG.replace("television", "projector");
+    s.app.reader.state.lock().unwrap().current = Some("b".into());
+    s.frame(Vec::new());
+    let new = s.whole.iter().find(|(text, _)| text.contains("projector")).unwrap().1;
+    assert!((new.left() - first.left()).abs() < 1.0);
+    // One that fits stays where it is.
+    s.app.reader.state.lock().unwrap().outputs[1].name = "Desk".into();
+    s.wait(0.5);
+    let desk = |s: &Screen| s.whole.iter().find(|(text, _)| text == "Desk").unwrap().1;
+    let first = desk(&s);
+    s.wait(3.0);
+    assert_eq!(desk(&s), first);
+    assert!(s.delay > Duration::from_secs(3600));
+}
+
+#[test]
 fn nothing_moves_once_it_has_arrived() {
     let mut s = Screen::with(THREE);
     for menu in [false, true] {
@@ -569,8 +617,8 @@ fn the_keyboard_gets_to_every_program() {
     let many: Vec<(String, u8)> = (0..9).map(|i| (format!("App{i}"), 10 + i)).collect();
     let mut s = Screen::with(&many.iter().map(|(name, volume)| (name.as_str(), *volume)).collect::<Vec<_>>());
     s.open(false);
-    // Both halves, then a logo and a slider for each.
-    for _ in 0..2 + 9 * 2 {
+    // Both halves and the drawings in them, then a logo and a slider for each.
+    for _ in 0..4 + 9 * 2 {
         s.key(Key::Tab, Default::default());
     }
     s.wait(0.5);
@@ -843,6 +891,15 @@ fn a_program_is_kept_out_of_the_popup_and_comes_back() {
 }
 
 #[test]
+fn a_taskbar_kept_out_by_hand_before_is_not_offered_any_more() {
+    let mut s = settings(settings::Section::Apps);
+    s.app.prefs.hidden.insert("smooth.exe".into(), ("Smooth".into(), String::new()));
+    s.app.prefs.hidden.insert("vlc.exe".into(), ("Vlc".into(), String::new()));
+    s.wait(0.5);
+    assert!(s.words().contains(&"Vlc") && !s.words().contains(&"Smooth"), "{:?}", s.words());
+}
+
+#[test]
 fn a_shortcut_is_pressed_to_be_set() {
     let both = egui::Modifiers { ctrl: true, alt: true, ..Default::default() };
     let mut s = settings(settings::Section::General);
@@ -867,6 +924,43 @@ fn a_shortcut_is_pressed_to_be_set() {
     s.frame(Vec::new());
     assert_eq!(s.asks(), [Ask::TalkMute(true)]);
     assert_eq!(s.app.reader.on_the_bar(), Some((Kind::Mic, "Microphone muted".into())));
+}
+
+#[test]
+fn the_drawings_at_the_top_mute_without_opening_a_list() {
+    let mut s = Screen::with(&[("Discord", 64)]);
+    s.open(false);
+    let y = ROOM + MARGIN + SWITCH / 2.0;
+    let (out, talk) = (pos2(ROOM + MARGIN + 20.0, y), pos2(WIDTH / 2.0 + ROOM + BESIDE / 2.0 + 20.0, y));
+    let muted = |s: &Screen| { let state = s.app.reader.state.lock().unwrap(); (state.whole.muted, state.talk.muted) };
+    for (at, now, ask) in [(talk, (false, true), Ask::TalkMute(true)), (out, (true, true), Ask::WholeMute(true)), (talk, (true, false), Ask::TalkMute(false)), (out, (false, false), Ask::WholeMute(false))] {
+        s.click(at);
+        s.wait(0.5);
+        assert_eq!((muted(&s), s.app.list), (now, None));
+        assert_eq!(s.asks(), [ask]);
+        assert_eq!(s.words().iter().filter(|word| **word == "Muted").count(), usize::from(now.0) + usize::from(now.1));
+    }
+    assert_eq!(s.delay, Duration::MAX);
+    // Right beside it, the list opens as ever.
+    s.click(talk + vec2(22.0, 0.0));
+    s.wait(0.5);
+    assert_eq!((muted(&s), s.app.list), ((false, false), Some(true)));
+    // While it's open the drawing still only mutes.
+    s.click(talk);
+    s.wait(0.5);
+    assert_eq!((muted(&s), s.app.list), ((false, true), Some(true)));
+}
+
+#[test]
+fn without_a_microphone_its_drawing_is_part_of_the_button() {
+    let mut s = Screen::of(State::default());
+    s.open(false);
+    for (input, left) in [(false, MARGIN), (true, WIDTH / 2.0 + BESIDE / 2.0)] {
+        s.click(pos2(ROOM + left + 20.0, ROOM + MARGIN + SWITCH / 2.0));
+        s.wait(0.5);
+        assert_eq!(s.app.list, Some(input));
+        assert!(s.asks().is_empty());
+    }
 }
 
 #[test]

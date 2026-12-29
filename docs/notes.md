@@ -11,12 +11,14 @@ it only talks to this PC, and online only to look for new versions if that's swi
   muted, and it only says so while both are.
 - Rows are programs that play, or did in the last half hour, the latest first. If there are none, it's whatever could play, and
   without any of those it's the volume of everything. Six are in view; with more, the wheel over the logos goes through them.
-- Click a logo to mute. The wheel over a slider changes it by 2, a double-click makes it 100.
+- Click a logo to mute. The drawings on the two buttons at the top do the same for everything and for the microphone. The wheel over a slider changes it by 2, a double-click makes it 100.
 - The lighter part of the blue is how loud it is right now.
 - Small sounds when something is switched or muted are off until they're turned on in the settings. They're made in `src/chime.rs`, and
   Mixer leaves itself out of its own list of programs that play. Other copies too, as Windows may still list one that was closed long
   ago: they're known by what the file says about itself (`is_mixer` in `sound.rs`), whatever it's called. So are programs that
   were deleted, unless they play or still run (`is_gone`).
+- The Smooth taskbar has no row either (`LISTENING` in `mix.rs`). It only listens, for the little bars that move with the music, and to
+  Windows that looks like playing.
 - **Settings**: the two favourites, a name and a drawing for each device and which are in the lists, which programs show up and for how
   long, how the popup looks, and shortcuts that open Mixer, swap the output or mute the microphone. What's rarely needed is behind
   Advanced options.

@@ -3,7 +3,7 @@
 use super::{parts::*, *};
 use crate::{icons::Icon, keys};
 use egui::{Stroke, StrokeKind};
-use mixer::{keep::Keys, mix::STAYS};
+use mixer::{keep::Keys, mix::{STAYS, is_silent}};
 
 pub const SETTINGS: Vec2 = vec2(860.0, 580.0);
 const SIDE: f32 = 192.0;
@@ -479,7 +479,7 @@ impl App {
         let mut y = room.top() + 45.0;
         let mut all: Vec<Row> = state.apps.clone();
         for (key, (name, path)) in &self.prefs.hidden {
-            if all.iter().all(|row| row.key != *key) {
+            if !is_silent(key) && all.iter().all(|row| row.key != *key) {
                 all.push(Row { key: key.clone(), name: name.clone(), path: path.clone(), volume: 0, muted: false, playing: false, elsewhere: None, peak: 0.0 });
             }
         }

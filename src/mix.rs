@@ -283,6 +283,15 @@ pub const STAYS: u64 = 30 * 60;
 /// Programs that only pass on what others play. Turning those down turns everything down.
 const PASSING_ON: &[&str] = &["steelseriessonar.exe", "voicemeeter.exe", "voicemeeterpro.exe", "voicemeeter8.exe", "wavelink.exe", "audiodg.exe"];
 
+/// Programs that only listen, to draw little bars that move with the music. To Windows that's the same as playing: the Smooth taskbar
+/// would have a row for as long as anything plays, and its volume does nothing.
+const LISTENING: &[&str] = &["smooth.exe"];
+
+/// Whether a program never has a row, as nobody hears anything of its own.
+pub fn is_silent(key: &str) -> bool {
+    PASSING_ON.contains(&key) || LISTENING.contains(&key)
+}
+
 /// Streams with the same key share a row.
 pub fn key(path: &str) -> String {
     let file = path.rsplit(['\\', '/']).next().unwrap_or(path).to_lowercase();
@@ -318,7 +327,7 @@ pub fn apps(streams: &[Stream], outputs: &[Output], current: Option<&str>, (now,
     let mut keys: Vec<String> = Vec::new();
     for stream in streams {
         let key = key(&stream.path);
-        if !key.is_empty() && !PASSING_ON.contains(&key.as_str()) && !keys.contains(&key) {
+        if !key.is_empty() && !is_silent(&key) && !keys.contains(&key) {
             keys.push(key);
         }
     }

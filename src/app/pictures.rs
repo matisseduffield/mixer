@@ -229,6 +229,17 @@ fn pictures() {
     let mut screen = start(state, false);
     press(&mut screen, true);
     save("p2 muted microphone", &screen);
+    let mut state = made_up(DESIGN);
+    (state.talk.muted, state.whole.muted) = (true, true);
+    let mut screen = start(state, false);
+    save("m1 both muted", &screen);
+    screen.frame(vec![egui::Event::PointerMoved(pos2(WIDTH / 2.0 + ROOM + BESIDE / 2.0 + 20.0, ROOM + MARGIN + SWITCH / 2.0))]);
+    screen.wait(0.5);
+    save("m2 muted and pointed at", &screen);
+    let mut screen = start(made_up(DESIGN), false);
+    screen.frame(vec![egui::Event::PointerMoved(pos2(WIDTH / 2.0 + ROOM + BESIDE / 2.0 + 20.0, ROOM + MARGIN + SWITCH / 2.0))]);
+    screen.wait(0.5);
+    save("m3 pointed at", &screen);
     let mut screen = start(made_up(MORE), false);
     (screen.app.prefs.rows, screen.app.prefs.numbers) = (8, false);
     screen.open(false);
@@ -298,4 +309,23 @@ fn a_picture_has_the_colours_that_were_drawn() {
     assert_eq!(dot(1.0, 1.0), GREEN_WALL.to_array());
     // Between the switch and the first row there's only the sheet.
     assert_eq!(dot(ROOM + 152.0, ROOM + 4.0), look::PANEL.to_array());
+}
+
+/// A long name on a top button: at rest, while it goes by, and at its end.
+#[test]
+#[ignore = "only when pictures are wanted"]
+fn names_going_by() {
+    let folder = std::path::PathBuf::from(std::env::var_os("MIXER_PICTURES").expect("MIXER_PICTURES says where they go"));
+    let mut state = made_up(&[("Discord", 64), ("Spotify", 28), ("Steam", 80)]);
+    state.outputs.push(Output::new("x", "Arctis Nova Pro Wireless", Kind::Headset));
+    state.current = Some("x".into());
+    let mut screen = Screen::scaled(state, 2.0);
+    screen.open(false);
+    let save = |screen: &Screen, at: usize| screen.paper.draw(&screen.ctx, screen.size(), 2.0, GREEN_WALL).save(folder.join(format!("name {at}.png"))).unwrap();
+    save(&screen, 0);
+    screen.frame(vec![egui::Event::PointerMoved(pos2(ROOM + 80.0, ROOM + 33.0))]);
+    for at in 1..4 {
+        screen.wait([1.0, 0.6, 4.0][at - 1]);
+        save(&screen, at);
+    }
 }

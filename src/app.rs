@@ -231,7 +231,7 @@ impl App {
                     ctx.input_mut(|i| i.pointer = Default::default());
                     ctx.memory_mut(|m| m.stop_text_input());
                     (self.waiting, self.unseen, self.problem, self.list) = (false, true, false, None);
-                    motion::jump(ctx, drawer(), 0.0);
+                    [drawer(), passed(false, false), passed(false, true), passed(true, false), passed(true, true)].into_iter().for_each(|id| motion::jump(ctx, id, 0.0));
                     self.drawer = 0.0;
                     (self.opened, self.had_focus) = (Instant::now(), false);
                     self.watch(true);
@@ -339,6 +339,12 @@ impl App {
         self.reader.follow();
         self.reader.ask(Ask::TalkMute(on));
         self.ring(if on { Chime::Mute } else { Chime::Unmute }, Duration::ZERO);
+    }
+
+    /// Mutes everything or not.
+    fn silence(&mut self, on: bool) {
+        self.reader.state.lock().unwrap().whole.muted = on;
+        self.reader.ask(Ask::WholeMute(on));
     }
 
     /// How things are, the way the settings want them shown.
@@ -648,7 +654,12 @@ impl App {
             let rect = Rect::from_min_size(pos2(left, sheet.top() + MARGIN), vec2(wide, SWITCH));
             let face = state.using(input).map(|one| state.face(one));
             let muted = if input { state.talk.muted } else { state.whole.muted };
-            if top_button(ui, rect, input, face, muted, self.list == Some(input)).clicked() {
+            let can = if input { state.mic.is_some() } else { state.current.is_some() };
+            let (pressed, hush) = top_button(ui, rect, input, face, can.then_some(muted), self.list == Some(input));
+            if hush {
+                if input { self.hush(None) } else { self.silence(!muted) }
+            }
+            if pressed {
                 self.list = if self.list == Some(input) { None } else { Some(input) };
                 if self.list.is_some() {
                     self.shown = input;
@@ -722,10 +733,7 @@ impl App {
                 self.reader.state.lock().unwrap().whole.volume = to;
                 self.reader.ask(Ask::WholeVolume(to));
             }
-            (Some(Change::Mute(on)), false) => {
-                self.reader.state.lock().unwrap().whole.muted = on;
-                self.reader.ask(Ask::WholeMute(on));
-            }
+            (Some(Change::Mute(on)), false) => self.silence(on),
             (Some(Change::Volume(to)), true) => {
                 self.reader.state.lock().unwrap().talk.volume = to;
                 self.reader.ask(Ask::TalkVolume(to));
@@ -959,8 +967,10 @@ fn strokes(painter: &Painter, at: Pos2, lines: &[drawing::Line], size: f32, widt
     }
 }
 
-/// What's in use, and that there's more to choose from.
-fn top_button(ui: &egui::Ui, rect: Rect, input: bool, face: Option<Face>, muted: bool, open: bool) -> egui::Response {
+/// What's in use, and that there's more to choose from. Its drawing is a button of its own, which mutes, unless there's nothing to mute.
+/// Which of the two was pressed.
+fn top_button(ui: &egui::Ui, rect: Rect, input: bool, face: Option<Face>, muted: Option<bool>, open: bool) -> (bool, bool) {
+    let (can, muted) = (muted.is_some(), muted == Some(true));
     let id = Id::unique(("top", input));
     let answer = ui.interact(rect, id, Sense::click());
     let face = face.unwrap_or_else(|| Face { kind: if input { Kind::Mic } else { Kind::Speakers }, name: "None".into(), under: String::new() });
@@ -980,31 +990,51 @@ fn top_button(ui: &egui::Ui, rect: Rect, input: bool, face: Option<Face>, muted:
     if answer.has_focus() {
         painter.rect_stroke(rect, CornerRadius::same(11), egui::Stroke::new(1.5, BLUE), egui::StrokeKind::Inside);
     }
+    // All of the button's left end can be pressed, and the tile in it says so.
+    let tile = Rect::from_center_size(rect.left_center() + vec2(20.0, 0.0), Vec2::splat(30.0));
+    let mark = can.then(|| {
+        let mark = ui.interact(rect.with_max_x(rect.left() + 37.0), id.with("mute"), Sense::click());
+        let says = format!("{} the {}", if muted { "Unmute" } else { "Mute" }, if input { "microphone" } else { "sound" });
+        mark.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &says));
+        mark
+    });
+    let hush = mark.as_ref().is_some_and(egui::Response::clicked);
+    let lit = motion::turn(ctx, id.with("mark near"), mark.as_ref().is_some_and(|mark| mark.hovered() || mark.has_focus()), motion::QUICK);
+    let quiet = motion::turn(ctx, id.with("quiet"), muted, motion::QUICK);
+    for (at, colour) in [(quiet, RED.gamma_multiply(0.2)), (lit, if muted { RED.gamma_multiply(0.14) } else { white(26) })] {
+        if at > 0.0 {
+            painter.rect_filled(Rect::from_center_size(tile.center(), tile.size() * (0.7 + 0.3 * at)), CornerRadius::same(9), colour.gamma_multiply(at));
+        }
+    }
+    if mark.is_some_and(|mark| mark.has_focus()) {
+        painter.rect_stroke(tile, CornerRadius::same(9), egui::Stroke::new(1.5, BLUE), egui::StrokeKind::Inside);
+    }
     // What's new comes up from below, and its drawing grows from the middle.
     let fresh = renewed(ctx, id.with("face"), &says);
     let rise = 4.0 * (1.0 - fresh);
     // The left one is for listening and the right one for talking, whatever they are.
-    let (middle, ink) = (rect.left_center() + vec2(20.0, 0.0), if muted { RED } else { TEXT }.gamma_multiply(fresh));
+    let (middle, ink) = (tile.center(), TEXT.lerp_to_gamma(RED, quiet).gamma_multiply(fresh));
     let size = 18.0 * (0.7 + 0.3 * fresh);
-    if muted && input {
-        strokes(painter, middle, &drawing::muted(), size, 1.6, ink);
+    let kind = if input { Kind::Mic } else { face.kind };
+    if muted {
+        strokes(painter, middle, &drawing::muted(kind), if kind == Kind::Speakers { size * 1.12 } else { size }, 1.6, ink);
     } else {
-        sketch(painter, middle, if input { Kind::Mic } else { face.kind }, size, 1.6, ink);
+        sketch(painter, middle, kind, size, 1.6, ink);
     }
     let left = rect.left() + 38.0;
     let room = rect.right() - 22.0 - left;
-    let name = cut(painter, &face.name, 13.5, room, TEXT.gamma_multiply(fresh));
     let y = motion::near(ctx, rect.center().y);
     let up = if face.under.is_empty() { 0.0 } else { 7.5 };
-    painter.galley(pos2(left, motion::near(ctx, y - up + rise - name.size().y / 2.0)), name, TEXT);
+    let ground = look::PANEL.blend(white(15)).blend(white(12).gamma_multiply(near)).blend(white(30).gamma_multiply(on));
+    let line = |at: f32, high: f32| Rect::from_center_size(pos2(left + room / 2.0, y + at + rise), vec2(room, high));
+    passing(ui, passed(input, false), line(-up, 18.0), (&face.name, 13.5, TEXT.gamma_multiply(fresh)), ground, answer.hovered());
     if up > 0.0 {
-        let under = cut(painter, &face.under, 11.0, room, QUIET.gamma_multiply(fresh));
-        painter.galley(pos2(left, motion::near(ctx, y + 8.0 + rise - under.size().y / 2.0)), under, QUIET);
+        passing(ui, passed(input, true), line(8.0, 15.0), (&face.under, 11.0, QUIET.gamma_multiply(fresh)), ground, answer.hovered());
     }
     // It turns over when the list opens.
     let (tip, lift) = (pos2(rect.right() - 13.5, y), 2.0 * (1.0 - 2.0 * on));
     paint::line(painter, &[tip + vec2(-3.8, -lift), tip + vec2(0.0, lift), tip + vec2(3.8, -lift)], false, 1.5, QUIET);
-    answer
+    (answer.clicked(), hush)
 }
 
 /// A row of the list under the buttons.
@@ -1215,6 +1245,74 @@ fn line(ui: &egui::Ui, rect: Rect, row: &Line, face: Mark, feel: Feel) -> Option
     let number = if row.muted { "–".to_owned() } else { to.to_string() };
     painter.text(pos2(left + 286.0, y), Align2::RIGHT_CENTER, number, medium(13.0), QUIET.lerp_to_gamma(TEXT, grown));
     change
+}
+
+/// How far a name on a top button has gone by, or what's under it.
+fn passed(input: bool, under: bool) -> Id {
+    Id::unique(("passed", input, under))
+}
+
+/// How long the pointer has to stay before a long name sets off, how many points it then goes in a second, and how wide its soft end is.
+const STAYS: f64 = 0.35;
+const WALK: f32 = 45.0;
+const SOFT: f32 = 20.0;
+
+/// Words on one line: what they say, their size and colour. Those that are too long end softly, and go by once while someone points at
+/// them, until their end can be read.
+/// `ground` is what's behind it.
+fn passing(ui: &egui::Ui, id: Id, line: Rect, (words, size, ink): (&str, f32, Color32), ground: Color32, pointed: bool) {
+    let (ctx, painter) = (ui.ctx(), ui.painter());
+    let galley = painter.layout_no_wrap(words.to_owned(), medium(size), ink);
+    let over = galley.size().x - line.width();
+    let top = motion::near(ctx, line.center().y - galley.size().y / 2.0);
+    if over <= 0.0 {
+        ctx.data_mut(|d| d.remove::<(String, f64)>(id));
+        motion::jump(ctx, id, 0.0);
+        painter.galley(pos2(line.left(), top), galley, ink);
+        return;
+    }
+    let gone = if pointed {
+        let now = ctx.input(|i| i.time);
+        let since = ctx.data_mut(|d| {
+            let known = d.get_temp_mut_or_insert_with(id, || (galley.text().to_owned(), now));
+            if known.0 != galley.text() {
+                *known = (galley.text().to_owned(), now);
+            }
+            known.1
+        });
+        let long = f64::from(over / WALK).max(0.4);
+        let at = now - since - STAYS;
+        if at < 0.0 {
+            ctx.request_repaint_after(Duration::from_secs_f64(-at));
+        } else if at < long && !motion::calm() {
+            ctx.request_repaint();
+        }
+        // Slow at both ends.
+        let part = if motion::calm() { f32::from(at >= 0.0) } else { (at / long).clamp(0.0, 1.0) as f32 };
+        let gone = over * part * part * (3.0 - 2.0 * part);
+        motion::jump(ctx, id, gone);
+        gone
+    } else {
+        ctx.data_mut(|d| d.remove::<(String, f64)>(id));
+        motion::follow(ctx, id, 0.0, motion::SMOOTH)
+    };
+    let painter = painter.with_clip_rect(line.intersect(painter.clip_rect()));
+    painter.galley(pos2(motion::near(ctx, line.left() - gone), top), galley, ink);
+    // As soft as there's still something behind that end.
+    for (edge, inwards, hidden) in [(line.left(), 1.0, gone), (line.right(), -1.0, over - gone)] {
+        let soft = SOFT.min(hidden);
+        if soft <= 0.0 {
+            continue;
+        }
+        let mut veil = egui::Mesh::default();
+        for (x, colour) in [(edge, ground), (edge + soft * inwards, Color32::TRANSPARENT)] {
+            veil.colored_vertex(pos2(x, line.top()), colour);
+            veil.colored_vertex(pos2(x, line.bottom()), colour);
+        }
+        veil.add_triangle(0, 1, 2);
+        veil.add_triangle(1, 2, 3);
+        painter.add(veil);
+    }
 }
 
 /// On one line, with dots at the end if it's too long.

@@ -81,13 +81,13 @@ pub fn of(kind: Kind) -> Vec<Line> {
     }
 }
 
-/// A microphone with a line through it, which has some room on both sides.
-pub fn muted() -> Vec<Line> {
+/// One of them with a line through it, which has some room on both sides.
+pub fn muted(kind: Kind) -> Vec<Line> {
     let (from, to) = ((-8.0f32, -8.4f32), (8.0f32, 9.2f32));
     let long = (to.0 - from.0).hypot(to.1 - from.1);
     let clear = |p: &(f32, f32)| ((to.0 - from.0) * (p.1 - from.1) - (to.1 - from.1) * (p.0 - from.0)).abs() / long > 2.6;
     let mut lines = vec![open(vec![from, to])];
-    for line in of(Kind::Mic) {
+    for line in of(kind) {
         // Closely enough that it ends right where the room begins.
         let mut corners = line.points;
         if line.closed {

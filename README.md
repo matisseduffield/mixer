@@ -4,7 +4,7 @@
 <sub>One small program. No installer, no account. Online only to look for new versions, if you switch that on.</sub></p>
 
 - **Switch** where sound comes out and which microphone is used, right in the popup. Double-click the icon to swap your two favourites.
-- **Set a volume** for each app that's playing. Click its logo to mute it.
+- **Set a volume** for each app that's playing. Click its logo to mute it, or the microphone at the top.
 - **Shortcuts** to open Mixer, swap the output or mute the microphone.
 - **Name your devices,** and choose which ones and which apps show up.
 

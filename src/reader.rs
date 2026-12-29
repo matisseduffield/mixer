@@ -163,7 +163,7 @@ fn icon(state: &State) -> (Kind, String) {
 
 fn show_icon((kind, words): &(Kind, String)) {
     let size = platform::icon_size();
-    platform::set_icon(Picture { size, dots: drawing::dots(&if *kind == Kind::Mic { drawing::muted() } else { drawing::of(*kind) }, size, 0.86, 2.0, [255; 3]) }, words.clone());
+    platform::set_icon(Picture { size, dots: drawing::dots(&if *kind == Kind::Mic { drawing::muted(Kind::Mic) } else { drawing::of(*kind) }, size, 0.86, 2.0, [255; 3]) }, words.clone());
 }
 
 #[cfg(not(feature = "pretend"))]
