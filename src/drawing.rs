@@ -113,6 +113,14 @@ pub fn muted(kind: Kind) -> Vec<Line> {
     lines
 }
 
+/// How far a point is from a straight piece of a line.
+fn away((a, b): &((f32, f32), (f32, f32)), x: f32, y: f32) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let long = dx * dx + dy * dy;
+    let at = if long > 0.0 { (((x - a.0) * dx + (y - a.1) * dy) / long).clamp(0.0, 1.0) } else { 0.0 };
+    (x - a.0 - at * dx).hypot(y - a.1 - at * dy)
+}
+
 /// Red, green, blue and how solid, from the top: these lines in one colour, `part` of the square high.
 pub fn dots(lines: &[Line], size: usize, part: f32, thick: f32, colour: [u8; 3]) -> Vec<u8> {
     const FINE: usize = 5;
@@ -124,24 +132,53 @@ pub fn dots(lines: &[Line], size: usize, part: f32, thick: f32, colour: [u8; 3])
             line.points.windows(2).map(|two| (two[0], two[1])).chain(last)
         })
         .collect();
-    let covered = |x: f32, y: f32| {
-        pieces.iter().any(|(a, b)| {
-            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-            let long = dx * dx + dy * dy;
-            let at = if long > 0.0 { (((x - a.0) * dx + (y - a.1) * dy) / long).clamp(0.0, 1.0) } else { 0.0 };
-            (x - a.0 - at * dx).hypot(y - a.1 - at * dy) <= thick / 2.0
-        })
-    };
     let mut dots = Vec::with_capacity(size * size * 4);
+    let middle = size as f32 / 2.0;
+    // From the middle of a dot to its corners, and then the line's own half: what's further off can't reach any of it.
+    let reach = scale * std::f32::consts::FRAC_1_SQRT_2 + thick / 2.0 + 0.001;
+    let mut near = Vec::new();
     for i in 0..size * size {
-        let middle = size as f32 / 2.0;
-        let full = (0..FINE * FINE).filter(|j| {
-            let x = (i % size) as f32 + ((j % FINE) as f32 + 0.5) / FINE as f32 - middle;
-            let y = (i / size) as f32 + ((j / FINE) as f32 + 0.5) / FINE as f32 - middle;
-            covered(x * scale, y * scale)
-        });
+        let (left, top) = ((i % size) as f32, (i / size) as f32);
+        let (x, y) = ((left + 0.5 - middle) * scale, (top + 0.5 - middle) * scale);
+        near.clear();
+        near.extend(pieces.iter().filter(|piece| away(piece, x, y) <= reach));
+        let full = if near.is_empty() {
+            0
+        } else {
+            let fine = |from: f32, j: usize| (from + (j as f32 + 0.5) / FINE as f32 - middle) * scale;
+            (0..FINE * FINE).filter(|j| near.iter().any(|piece| away(piece, fine(left, j % FINE), fine(top, j / FINE)) <= thick / 2.0)).count()
+        };
         dots.extend(colour);
-        dots.push((full.count() * 255 / (FINE * FINE)) as u8);
+        dots.push((full * 255 / (FINE * FINE)) as u8);
     }
     dots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaving_out_what_is_far_off_changes_no_dot() {
+        // Every bit of every dot, against every piece.
+        fn slowly(lines: &[Line], size: usize, part: f32, thick: f32) -> Vec<u8> {
+            let scale = 20.0 / (size as f32 * part);
+            let covered = |x: f32, y: f32| {
+                lines.iter().any(|line| {
+                    let last = line.closed.then(|| (line.points[line.points.len() - 1], line.points[0]));
+                    line.points.windows(2).map(|two| (two[0], two[1])).chain(last).any(|piece| away(&piece, x, y) <= thick / 2.0)
+                })
+            };
+            let at = |whole: usize, fine: usize| (whole as f32 + (fine as f32 + 0.5) / 5.0 - size as f32 / 2.0) * scale;
+            (0..size * size).map(|i| ((0..25).filter(|j| covered(at(i % size, j % 5), at(i / size, j / 5))).count() * 255 / 25) as u8).collect()
+        }
+        for kind in Kind::ALL.into_iter().chain([Kind::Mic]) {
+            for lines in [of(kind), muted(kind)] {
+                for (size, part, thick) in [(16, 0.86, 2.0), (21, 0.6, 1.5)] {
+                    let quick: Vec<u8> = dots(&lines, size, part, thick, [255; 3]).chunks_exact(4).map(|dot| dot[3]).collect();
+                    assert!(quick == slowly(&lines, size, part, thick), "{} at {size}", kind.name());
+                }
+            }
+        }
+    }
 }

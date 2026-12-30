@@ -24,6 +24,13 @@ it only talks to this PC, and online only to look for new versions if that's swi
   Advanced options.
 - Nothing runs while it's closed, except one look when a program has been quiet for half an hour, and a few tries if Windows' sound
   isn't there. Windows says when something changes. How loud things are is only asked while it's open.
+  Which devices there are is only asked when Windows says those changed, and when the popup opens: that takes it far longer than saying
+  which programs play (`Ask::Look` and `Ask::Programs`).
+- It's drawn with Direct3D 11 (`popup/src/run.rs` and `d3d.rs`), and the graphics card is let go 20 seconds after the popup closed:
+  that was most of the memory Mixer took. What's drawn is still egui's, and the app still an `eframe::App`.
+- What's copied goes to Windows' own clipboard and comes from there (`popup/src/clip.rs`): eframe's part for that is switched off.
+- A right-click on the icon while the settings are open puts them away and opens the menu, as that's where Quit is.
+- Where the icon was pressed is only written down once the popup closes (`keep_place` in `app.rs`), as the popup would wait for it.
 
 ## Good to know
 

@@ -484,3 +484,23 @@ fn a_favourite_keeps_its_name_and_drawing_in_another_port() {
     assert_eq!((state.outputs[at].called.as_deref(), state.outputs[at].drawn, state.outputs[at].hidden), (Some("Cans"), Some(Kind::Earbuds), true));
     assert!(!kept.prefs.called.contains_key(&id));
 }
+
+#[cfg(windows)]
+#[test]
+fn what_was_chosen_is_kept_when_the_file_is_held_for_a_moment() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = std::env::temp_dir().join(format!("mixer-replaced-{}.json", std::process::id()));
+    let mut kept = Kept::default();
+    kept.save(&file).unwrap();
+    // The way a virus scanner or a backup may have it: others can read it, but it can't be replaced.
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+    let letting_go = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(held);
+    });
+    kept.prefs.step = 5;
+    let saved = kept.save(&file);
+    letting_go.join().unwrap();
+    assert!(saved.is_ok() && Kept::load(&file).prefs.step == 5, "{saved:?}");
+    std::fs::remove_file(file).unwrap();
+}

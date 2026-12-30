@@ -178,7 +178,7 @@ impl App {
             (Section::Apps, 91.0, Pic::Icon(Icon::Bars), BLUE, "Apps"),
             (Section::Popup, 127.0, Pic::Icon(Icon::Phone), ORANGE, "Popup"),
             (Section::General, 163.0, Pic::Icon(Icon::Sliders), GREY, "General"),
-            (Section::About, 500.0, Pic::Icon(Icon::Info), GREY, "About"),
+            (Section::About, 536.0, Pic::Icon(Icon::Info), GREY, "About"),
         ];
         for (section, top, pic, colour, words) in rows {
             let rect = place(top);
@@ -196,18 +196,6 @@ impl App {
                 self.ask_for_keys();
                 self.start_page(&ctx);
             }
-        }
-        let rect = place(536.0);
-        let answer = press(ui, rect, Id::unique("quit"), "Quit Mixer");
-        let lit = near(&ctx, &answer);
-        glow(painter, rect, 9.0, 12, lit);
-        focused(painter, rect, 9.0, &answer);
-        let ink = QUIET.lerp_to_gamma(TEXT, lit);
-        draw(painter, rect.left_center() + vec2(20.0, 0.0), Icon::Power, 15.0, 1.5, ink);
-        write(painter, rect.left_center() + vec2(41.0, 0.0), "Quit", medium(14.0), 90.0, ink);
-        if answer.clicked() {
-            self.window.hide();
-            platform::leave();
         }
     }
 

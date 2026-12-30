@@ -258,7 +258,7 @@ impl Kept {
     /// Whatever can't be read, such as something a later version wrote, is left out and the rest still counts. If that's all of it, the
     /// file stays beside the new one, as `mixer.bad`. If it can't even be opened, it's `unread`.
     pub fn load(path: &Path) -> Self {
-        match patiently(|| std::fs::read(path)) {
+        match patiently(&[10, 30, 60, 120, 250, 500, 1000], || std::fs::read(path)) {
             Ok(bytes) => Self::from(bytes, path),
             Err(why) => Self { unread: why.kind() != std::io::ErrorKind::NotFound, ..Self::default() },
         }
@@ -310,17 +310,20 @@ impl Kept {
             std::fs::create_dir_all(folder)?;
         }
         let fresh = path.with_extension("new");
-        let mut file = std::fs::File::create(&fresh)?;
+        let mut file = patiently(SHORTLY, || std::fs::File::create(&fresh))?;
         file.write_all(&serde_json::to_vec_pretty(self)?)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&fresh, path)
+        patiently(SHORTLY, || std::fs::rename(&fresh, path))
     }
 }
 
+/// The popup waits for what's written.
+const SHORTLY: &[u64] = &[10, 30, 60, 120];
+
 /// Virus scanners and backups hold on to a file for a moment, and Windows then lets nobody else at it.
-fn patiently<T>(action: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
-    for wait in [10, 30, 60, 120, 250, 500, 1000] {
+fn patiently<T>(waits: &[u64], action: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+    for &wait in waits {
         match action() {
             // 5 is access denied, 32 and 33 mean another program has it open.
             Err(why) if matches!(why.raw_os_error(), Some(5 | 32 | 33)) => std::thread::sleep(Duration::from_millis(wait)),

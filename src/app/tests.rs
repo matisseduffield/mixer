@@ -461,6 +461,51 @@ fn a_choice_made_while_the_settings_cannot_be_opened_leaves_the_others_alone() {
 }
 
 #[test]
+fn where_the_icon_was_pressed_is_written_down_once_it_closes() {
+    let mut s = Screen::with(THREE);
+    // It was pressed there before, and here nobody knows where it is.
+    let before = |s: &mut Screen| {
+        s.app.reader.kept.lock().unwrap().anchor = Some((7, 9));
+        s.app.save();
+        s.open(false);
+        assert!(s.app.elsewhere && Kept::load(&s.app.reader.file).anchor == Some((7, 9)), "the popup doesn't wait for that");
+    };
+    let after = |s: &Screen| assert!(!s.app.elsewhere && Kept::load(&s.app.reader.file).anchor.is_none());
+    before(&mut s);
+    s.app.close();
+    after(&s);
+    before(&mut s);
+    s.tell.send(Event::Closed).unwrap();
+    s.frame(Vec::new());
+    after(&s);
+    // Nothing is written where nothing changed.
+    std::fs::remove_file(&s.app.reader.file).unwrap();
+    s.open(false);
+    s.app.close();
+    assert!(!s.app.reader.file.exists());
+    // A new version opens in the same place, and reads it from there.
+    before(&mut s);
+    s.app.keep_place();
+    after(&s);
+}
+
+#[test]
+fn the_menu_can_be_opened_while_the_settings_are() {
+    let mut s = Screen::with(THREE);
+    s.open(true);
+    let menu = s.size();
+    s.app.close();
+    s.app.open_settings(&s.ctx.clone(), settings::Section::General);
+    s.wait(0.5);
+    assert!(s.app.settings.is_some());
+    s.open(true);
+    assert!(s.app.settings.is_none() && s.app.page == Page::Menu);
+    assert_eq!(s.size(), menu);
+    s.click_on("Settings");
+    assert!(s.app.settings.is_some());
+}
+
+#[test]
 fn a_double_click_on_the_icon_swaps_and_shows_it() {
     let mut s = Screen::with(THREE);
     s.tell.send(Event::Opened { menu: false }).unwrap();

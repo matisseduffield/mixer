@@ -257,7 +257,7 @@ impl Window {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let window = match cc.window_handle().map(|h| h.as_raw()) {
             Ok(RawWindowHandle::Win32(h)) => Self(h.hwnd.get()),
-            _ => Self(0),
+            _ => Self(crate::run::window()),
         };
         // It draws its own corners, edge and shadow.
         let (square, none) = (DWMWCP_DONOTROUND, DWMWA_COLOR_NONE);
@@ -439,9 +439,10 @@ impl Window {
         }
         self.cloak(true);
         self.stay_out();
+        // Before it's shown: the app's thread may draw right away, and if that was all there was to draw, it says the size only once.
+        *COMING.lock().unwrap() = Some(Coming { asked: unsafe { GetTickCount64() }, sized: None });
         unsafe { ShowWindow(self.hwnd(), SW_SHOW) };
         self.place(None);
-        *COMING.lock().unwrap() = Some(Coming { asked: unsafe { GetTickCount64() }, sized: None });
         self.front();
         if !later(UNCLOAK, 90) {
             self.cloak(false);
@@ -565,8 +566,14 @@ pub fn left_menu() {
 fn clicked(shell: &Shell, menu: bool) {
     let window = shell.window;
     if SPREAD.load(Relaxed) {
-        window.show();
-        return;
+        if !menu {
+            window.show();
+            return;
+        }
+        // The menu comes from the same window, so the settings make way for it. Minimised, they'd take it along.
+        window.cloak(true);
+        window.unminimise();
+        window.gather();
     }
     unsafe {
         // The click already took the focus, which closed the popup: that was the whole point of it.
@@ -901,6 +908,8 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         TRAY => match l as u32 {
             WM_LBUTTONDBLCLK => DOUBLE.store(true, Relaxed),
             WM_LBUTTONDOWN => DOUBLE.store(false, Relaxed),
+            // Whoever points at the icon is about to press it.
+            WM_MOUSEMOVE => crate::run::soon(),
             WM_LBUTTONUP => clicked(shell, false),
             WM_RBUTTONUP => clicked(shell, true),
             WM_MBUTTONUP => (shell.tell)(Event::Swap),
@@ -1075,7 +1084,7 @@ pub fn follow_move() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// This test is also the programs in it, when it's started with a word for what they do.
@@ -1228,7 +1237,7 @@ mod tests {
     static STARTING: Mutex<()> = Mutex::new(());
 
     /// One test at a time: there's one window in front, and one popup being watched.
-    static TURN: Mutex<()> = Mutex::new(());
+    pub(crate) static TURN: Mutex<()> = Mutex::new(());
 
     /// Windows that belong to another thread, as the popup does. They wait off to the side, and aren't shown yet.
     fn made_elsewhere(name: &str, many: usize) -> Vec<Window> {
@@ -1366,7 +1375,12 @@ mod tests {
             assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stdout));
             return;
         }
+        /// Draws only once, the moment it's shown, and then has nothing more to draw.
+        static ONCE: AtomicBool = AtomicBool::new(false);
         unsafe extern "system" fn app(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if message == WM_SHOWWINDOW && w != 0 && ONCE.swap(false, Relaxed) {
+                Window(hwnd as isize).place(Some((360, 386)));
+            }
             unsafe { DefWindowProcW(hwnd, message, w, l) }
         }
         /// Lets the window's thread answer for so long, or until this has been said.
@@ -1417,6 +1431,25 @@ mod tests {
             HIDDEN_AT.store(0, Relaxed);
             PostMessageW(tray_window(), OPEN, 0, 0);
             assert!(go_on(&heard, Event::Shown, 4000));
+
+            // One that said it right away, before Windows was done showing it, was heard.
+            popup.hide();
+            HIDDEN_AT.store(0, Relaxed);
+            ONCE.store(true, Relaxed);
+            PostMessageW(tray_window(), OPEN, 0, 0);
+            assert!(go_on(&heard, Event::Shown, 700), "it only says so once");
+
+            // The menu can be had while the settings are open, also minimised.
+            for how in [SW_SHOW, SW_MINIMIZE] {
+                popup.spread();
+                ShowWindow(hwnd, how);
+                go_on(&heard, Event::Shown, 300);
+                PostMessageW(tray_window(), TRAY, 0, WM_RBUTTONUP as LPARAM);
+                assert!(go_on(&heard, Event::Shown, 4000));
+                assert!(popup.visible() && IsIconic(hwnd) == 0 && MENU.load(Relaxed) && !SPREAD.load(Relaxed));
+                popup.hide();
+                HIDDEN_AT.store(0, Relaxed);
+            }
         }
     }
 }

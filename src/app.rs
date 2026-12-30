@@ -14,6 +14,7 @@ use popup::{
     motion, notice, paint,
     platform::{self, Event, Window},
 };
+use renew::Stage;
 use std::{
     collections::HashMap,
     sync::mpsc,
@@ -120,6 +121,8 @@ pub struct App {
     /// Started with Windows, and not opened since.
     waiting: bool,
     watching: bool,
+    /// The icon was pressed somewhere else than what's written down.
+    elsewhere: bool,
     opened: Instant,
     had_focus: bool,
     size: Vec2,
@@ -209,6 +212,7 @@ impl App {
             unseen: true,
             waiting: false,
             watching: false,
+            elsewhere: false,
             opened: Instant::now(),
             had_focus: false,
             size: Vec2::ZERO,
@@ -234,6 +238,10 @@ impl App {
             match event {
                 Event::Opened { menu } => {
                     motion::settle(!self.prefs.moving);
+                    // The menu was asked for while they were open.
+                    if self.settings.take().is_some() {
+                        self.ask_for_keys();
+                    }
                     self.turn_to(ctx, if menu { Page::Menu } else { Page::Main });
                     self.free = platform::free_height();
                     // A file that couldn't be read the last time gets another chance.
@@ -247,14 +255,10 @@ impl App {
                     (self.drawer, self.under) = (0.0, 0.0);
                     (self.opened, self.had_focus) = (Instant::now(), false);
                     self.watch(true);
-                    let moved = {
-                        let mut kept = self.reader.kept.lock().unwrap();
-                        let here = platform::anchor();
-                        std::mem::replace(&mut kept.anchor, here) != here
-                    };
-                    if moved {
-                        self.save();
-                    }
+                    // Written down once it closes: saving takes a moment, and the popup would come that much later.
+                    let mut kept = self.reader.kept.lock().unwrap();
+                    let here = platform::anchor();
+                    self.elsewhere |= std::mem::replace(&mut kept.anchor, here) != here;
                 }
                 Event::Shown => {
                     self.take_rows();
@@ -263,7 +267,10 @@ impl App {
                 }
                 Event::Beside if self.settings.is_some() => {}
                 Event::Beside => self.close(),
-                Event::Closed => self.put_away(),
+                Event::Closed => {
+                    self.put_away();
+                    self.keep_place();
+                }
                 Event::Swap if self.prefs.swap => self.other_side(),
                 Event::Swap => {}
                 Event::Keys(1) => self.other_side(),
@@ -419,6 +426,7 @@ impl App {
 
     /// Writes down what's kept. If the file couldn't be opened before, what's in there comes first.
     fn save(&mut self) {
+        self.elsewhere = false;
         self.read_late();
         self.reader.save();
     }
@@ -701,12 +709,20 @@ impl App {
         } else {
             self.window.hide();
         }
+        self.keep_place();
     }
 
     fn put_away(&mut self) {
         self.had_focus = false;
         self.updates.seen();
         self.watch(false);
+    }
+
+    /// Where the icon was pressed, if that isn't written down yet.
+    fn keep_place(&mut self) {
+        if self.elsewhere {
+            self.save();
+        }
     }
 
     /// Where sound comes out and where it goes in, each with a list to choose from.
@@ -976,6 +992,7 @@ impl App {
         }
         if option(ui, row(first + 2), "quit", &format!("Quit {NAME}"), RED, Tile::Power) {
             self.window.hide();
+            self.keep_place();
             platform::leave();
         }
     }
@@ -991,6 +1008,10 @@ impl eframe::App for App {
         }
         self.take_events(ctx);
         self.try_again(ctx);
+        // The new version opens where this one was, and reads that from the file.
+        if self.updates.stage() == Stage::Ready {
+            self.keep_place();
+        }
         notice::tend(&self.updates, NAME, true);
     }
 

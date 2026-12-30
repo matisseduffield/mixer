@@ -37,9 +37,13 @@ struct World {
     /// For everything, for media and for calls.
     chosen: [String; 3],
     programs: Vec<Rc<RefCell<Program>>>,
+    /// How often Sonar was asked, and how long that waited.
+    sonar: Vec<Duration>,
     /// Goes up when Windows' sound is started again. Whatever was made before that is dead.
     age: u32,
     off: bool,
+    /// Only the microphones can't be opened.
+    deaf: bool,
     whole: f32,
     /// How loud the microphones are, whether they're muted, and how many listen to that.
     talk: (f32, bool, usize),
@@ -129,7 +133,7 @@ struct Device(String);
 impl IMMDevice_Impl for Device_Impl {
     fn Activate(&self, what: *const GUID, _: CLSCTX, _: *const PROPVARIANT, to: *mut *mut core::ffi::c_void) -> Result<()> {
         let (age, off) = world(|w| (w.age, w.off));
-        if off {
+        if off || world(|w| w.deaf && w.mics.contains(&self.0.as_str())) {
             return Err(E_FAIL.into());
         }
         let made: IUnknown = if unsafe { *what } == IAudioEndpointVolume::IID { IAudioEndpointVolume::from(Loud(age, world(|w| w.mics.contains(&self.0.as_str())), self.0.clone())).into() } else { IAudioSessionManager2::from(Manager(self.0.clone(), age)).into() };
@@ -487,6 +491,83 @@ fn a_program_goes_to_its_own_output_and_only_that_one() {
 }
 
 #[test]
+fn a_program_started_again_on_its_own_output_is_as_loud_as_it_was() {
+    let music = runs("gaming", "music.exe", MUSIC);
+    let mut s = scene();
+    s.desk.sound.own_policy = || Ok(Owns.into());
+    s.ask(owning(true, &[]));
+    s.ask(Ask::Own("music.exe".into(), Some("speakers".into())));
+    s.desk.sound.skipped += 3;
+    s.ask(Ask::Programs);
+    assert_eq!(owned(&s, "music.exe"), (Some("speakers".into()), true));
+    // Turned down while it's still where it was.
+    s.ask(Ask::Volume("music.exe".into(), 20));
+    // Paused, closed, and only a while later started again.
+    for state in [AudioSessionStateInactive, AudioSessionStateExpired] {
+        music.borrow_mut().state = state;
+        s.ask(Ask::Programs);
+    }
+    s.desk.sound.skipped += 5;
+    s.ask(Ask::Programs);
+    let again = runs("speakers", "music.exe", MUSIC + 4);
+    again.borrow_mut().volume = 1.0;
+    s.ask(Ask::Programs);
+    assert_eq!(mix::percent(again.borrow().volume), 20);
+    // From then on it's up to Windows again.
+    assert!(s.desk.sound.going.is_empty());
+}
+
+#[test]
+fn a_program_that_was_paused_is_still_late_when_it_goes_on() {
+    let music = runs("gaming", "music.exe", MUSIC);
+    let mut s = scene();
+    s.desk.sound.own_policy = || Ok(Owns.into());
+    s.ask(owning(true, &[]));
+    s.ask(Ask::Own("music.exe".into(), Some("speakers".into())));
+    s.desk.sound.skipped += 3;
+    s.ask(Ask::Programs);
+    assert!(owned(&s, "music.exe").1);
+    for state in [AudioSessionStateInactive, AudioSessionStateActive] {
+        music.borrow_mut().state = state;
+        s.ask(Ask::Programs);
+    }
+    assert!(owned(&s, "music.exe").1, "it plays where it was");
+}
+
+#[test]
+fn a_program_that_was_quiet_when_it_was_given_an_output_can_be_late_too() {
+    let music = runs("gaming", "music.exe", MUSIC);
+    music.borrow_mut().state = AudioSessionStateInactive;
+    let mut s = scene();
+    s.desk.sound.own_policy = || Ok(Owns.into());
+    s.ask(owning(true, &[]));
+    s.ask(Ask::Own("music.exe".into(), Some("speakers".into())));
+    s.desk.sound.skipped += 3;
+    s.ask(Ask::Programs);
+    assert!(!owned(&s, "music.exe").1, "nobody hears it yet");
+    music.borrow_mut().state = AudioSessionStateActive;
+    s.ask(Ask::Programs);
+    assert!(owned(&s, "music.exe").1, "it plays where it was");
+}
+
+#[test]
+fn switched_off_a_program_goes_back_as_loud_as_it_was() {
+    let music = runs("speakers", "music.exe", MUSIC);
+    music.borrow_mut().volume = 0.2;
+    let mut s = scene();
+    s.desk.sound.own_policy = || Ok(Owns.into());
+    world(|w| w.own = BTreeMap::from([(MUSIC, format!("{OWN_START}speakers{OWN_END}"))]));
+    s.ask(owning(false, &[("music.exe", "speakers")]));
+    assert!(world(|w| w.own.is_empty()));
+    // Windows moves it a moment later.
+    music.borrow_mut().state = AudioSessionStateInactive;
+    let moved = runs("gaming", "music.exe", MUSIC);
+    moved.borrow_mut().volume = 1.0;
+    s.ask(Ask::Programs);
+    assert_eq!(mix::percent(moved.borrow().volume), 20);
+}
+
+#[test]
 fn when_windows_gives_no_output_it_is_said_and_nothing_changes() {
     runs("gaming", "music.exe", MUSIC);
     let mut s = scene();
@@ -783,9 +864,79 @@ fn what_sonar_said_is_forgotten_when_it_stops_answering() {
     s.ask(Ask::Sonar(Some(said)));
     assert_eq!(looks(), before, "nothing new was said");
     s.ask(Ask::Sonar(None));
-    assert!(s.desk.sound.routes.is_empty() && looks() == before + 1);
-    s.ask(Ask::Sonar(None));
-    assert_eq!(looks(), before + 1);
+    assert!(s.desk.sound.routes.is_empty());
+    assert_eq!(looks(), before, "the devices are still the same");
+}
+
+#[test]
+fn sonar_is_asked_again_while_it_may_still_be_starting() {
+    let mut s = scene();
+    s.desk.sound.ask_sonar = |_, later| world(|w| w.sonar.push(later));
+    s.desk.sound.places.values_mut().for_each(|place| place.output.name = "SteelSeries Sonar - Gaming".into());
+    let mut asked = |skip: u64, said: Option<Routes>| {
+        s.desk.sound.skipped += skip;
+        s.ask(Ask::Sonar(said));
+        world(|w| std::mem::take(&mut w.sonar))
+    };
+    let again = [Duration::from_secs(SONAR_AGAIN)];
+    assert_eq!(asked(0, None), again);
+    assert!(asked(3, None).is_empty(), "that's under way already");
+    assert_eq!(asked(8, None), again);
+    assert!(asked(SONAR_STARTS, None).is_empty(), "it isn't there, or won't say");
+}
+
+#[test]
+fn a_program_that_begins_is_there_without_asking_for_the_devices() {
+    let music = plays("gaming", "music.exe");
+    let mut s = scene();
+    let looks = || world(|w| w.looks);
+    let before = looks();
+    let game = plays("headset", "game.exe");
+    s.ask(Ask::Programs);
+    assert_eq!(s.names(), ["game.exe", "music.exe"]);
+    (music.borrow_mut().volume, game.borrow_mut().state) = (0.2, AudioSessionStateExpired);
+    s.ask(Ask::Programs);
+    assert_eq!((s.names(), s.volume()), (vec!["music.exe".to_owned()], 20));
+    assert_eq!(looks(), before);
+    // Windows says so when it's about the devices, and the popup wants to know anyway when it opens.
+    world(|w| w.chosen = ["speakers", "speakers", "chat"].map(Into::into));
+    s.ask(Ask::Look);
+    assert_eq!((s.shown.lock().unwrap().current.as_deref(), looks()), (Some("speakers"), before + 1));
+    world(|w| w.chosen = ["headset", "headset", "chat"].map(Into::into));
+    s.ask(Ask::Watch(true));
+    assert_eq!((s.shown.lock().unwrap().current.as_deref(), looks()), (Some("headset"), before + 2));
+}
+
+#[test]
+fn devices_that_no_longer_answer_are_asked_for_again() {
+    plays("gaming", "game.exe");
+    let mut s = scene();
+    // Windows' sound was started again, and all that was said is that a program changed.
+    world(|w| w.age = 1);
+    let before = world(|w| w.looks);
+    s.ask(Ask::Programs);
+    assert_eq!((s.volume(), s.shown.lock().unwrap().whole.volume), (50, 70));
+    assert_eq!(world(|w| w.looks), before + 1);
+    // The same while there's nothing at all, and it goes on trying.
+    world(|w| w.off = true);
+    s.ask(Ask::Look);
+    s.ask(Ask::Programs);
+    assert!(s.desk.wake.is_some() && world(|w| w.looks) > before + 1);
+}
+
+#[test]
+fn the_volume_of_everything_goes_to_the_output_that_was_just_chosen() {
+    let mut s = scene();
+    // Both at once, before anybody looked.
+    s.ask.send(Ask::Output("speakers".into())).unwrap();
+    s.ask(Ask::WholeVolume(35));
+    assert_eq!(s.desk.sound.current().as_deref(), Some("speakers"));
+    assert_eq!((s.shown.lock().unwrap().current.as_deref(), mix::percent(world(|w| w.whole))), (Some("speakers"), 35));
+    // And a change from elsewhere counts as soon as Windows has said so.
+    world(|w| w.chosen = ["headset", "headset", "chat"].map(Into::into));
+    s.ask.send(Ask::Look).unwrap();
+    s.ask(Ask::WholeVolume(36));
+    assert_eq!(s.desk.sound.current().as_deref(), Some("headset"));
 }
 
 #[test]
@@ -1096,6 +1247,19 @@ fn a_program_that_is_kept_out_does_not_empty_the_list() {
     plays("gaming", "game.exe");
     s.ask(Ask::Look);
     assert_eq!(s.names(), ["game.exe", "wallpaper.exe"]);
+}
+
+#[test]
+fn a_microphone_that_could_not_be_opened_is_tried_again() {
+    world(|w| (w.mics, w.mic, w.deaf) = (vec!["desk"], ["desk"; 3].map(Into::into), true));
+    let mut s = scene();
+    world(|w| {
+        w.deaf = false;
+        w.silent.insert("desk".into());
+    });
+    plays("gaming", "game.exe");
+    s.ask(Ask::Programs);
+    assert!(s.shown.lock().unwrap().talk.muted);
 }
 
 #[test]
