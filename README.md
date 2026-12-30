@@ -8,6 +8,7 @@
 - **Give an app its own output,** like music on the speakers. Switch it on in the settings, then right-click the app.
 - **Shortcuts** to open Mixer, swap the output or mute the microphone.
 - **Name your devices,** and choose which ones and which apps show up.
+- **Light.** 8 MB of RAM at rest and one file of 7 MB, written in Rust. SteelSeries GG takes 209 MB, and 1.3 GB on the disk. [How it was measured](https://github.com/matisseduffield/kit/blob/main/docs/notes.md#how-light-they-are)
 
 <p align="center"><img src="docs/moving.webp" width="100%" align="top" alt="Mixer moving: a volume for each app, and where the sound goes"><img src="docs/output.webp" width="33.33%" align="top" alt="Outputs: Headset or speakers"><img src="docs/input.webp" width="33.33%" align="top" alt="Microphones: Switch or turn up"><img src="docs/mute.webp" width="33.33%" align="top" alt="Mute: Click an app's logo"><img src="docs/own.webp" width="100%" align="top" alt="An output for each app: Switch it on in the settings, then right-click an app"><img src="docs/apps.webp" width="100%" align="top" alt="Your apps: Hide the ones you never touch"></p>
 
