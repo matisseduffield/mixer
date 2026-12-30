@@ -12,12 +12,12 @@ use std::{
 };
 use windows::Win32::{
     Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
-    Foundation::{CloseHandle, HANDLE, PROPERTYKEY, STILL_ACTIVE},
+    Foundation::{CloseHandle, E_NOTIMPL, HANDLE, PROPERTYKEY, STILL_ACTIVE},
     Media::Audio::{Endpoints::*, *},
     Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, QueryDosDeviceW, VerQueryValueW},
-    System::{Com::*, Threading::*},
+    System::{Com::*, Threading::*, WinRT::RoGetActivationFactory},
 };
-use windows_core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, PWSTR, Result, implement, interface};
+use windows_core::{BOOL, GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, PWSTR, Result, implement, interface};
 
 #[cfg(test)]
 mod tests;
@@ -30,6 +30,8 @@ pub enum Ask {
     Input(String),
     Volume(String, u8),
     Mute(String, bool),
+    /// A program's own output, or nothing for the same as all others.
+    Own(String, Option<String>),
     WholeVolume(u8),
     WholeMute(bool),
     /// The microphone's.
@@ -53,11 +55,14 @@ pub struct Rules {
     pub calls_along: bool,
     /// The keys of programs that never show up. They're told about all the same, as the settings have them.
     pub hidden: BTreeSet<String>,
+    /// Whether programs can have an output of their own, and which were given one here. Switched off, those lose it again.
+    pub own: bool,
+    pub given: BTreeMap<String, String>,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Self { stays: mix::STAYS, calls_along: true, hidden: BTreeSet::new() }
+        Self { stays: mix::STAYS, calls_along: true, hidden: BTreeSet::new(), own: false, given: BTreeMap::new() }
     }
 }
 
@@ -81,6 +86,58 @@ unsafe trait IPolicyConfig: IUnknown {
     fn set_default_endpoint(&self, id: PCWSTR, role: ERole) -> HRESULT;
 }
 const POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+// The same goes for the output of a single program: this is what Windows' own volume mixer uses. Only the two at the end are used here.
+macro_rules! own_policy {
+    ($name:ident, $id:literal) => {
+        #[interface($id)]
+        unsafe trait $name: IUnknown {
+            fn a(&self) -> HRESULT; fn b(&self) -> HRESULT; fn c(&self) -> HRESULT; fn d(&self) -> HRESULT; fn e(&self) -> HRESULT;
+            fn f(&self) -> HRESULT; fn g(&self) -> HRESULT; fn h(&self) -> HRESULT; fn i(&self) -> HRESULT; fn j(&self) -> HRESULT;
+            fn k(&self) -> HRESULT; fn l(&self) -> HRESULT; fn m(&self) -> HRESULT; fn n(&self) -> HRESULT; fn o(&self) -> HRESULT;
+            fn p(&self) -> HRESULT; fn q(&self) -> HRESULT; fn r(&self) -> HRESULT; fn s(&self) -> HRESULT; fn t(&self) -> HRESULT;
+            fn u(&self) -> HRESULT; fn v(&self) -> HRESULT;
+            fn set_own(&self, process: u32, flow: EDataFlow, role: ERole, output: *mut core::ffi::c_void) -> HRESULT;
+            fn get_own(&self, process: u32, flow: EDataFlow, role: ERole, output: *mut *mut core::ffi::c_void) -> HRESULT;
+        }
+    };
+}
+own_policy!(IOwnPolicy, "ab3d4648-e242-459f-b02f-541c70306324");
+// As it was called before Windows 11.
+own_policy!(IOwnPolicyBefore, "2a59116d-6c4f-45e0-a74f-707e3fef9258");
+
+/// Windows has a longer name for an output here.
+const OWN_START: &str = r"\\?\SWD#MMDEVAPI#";
+const OWN_END: &str = "#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+
+fn own_policy() -> Result<IOwnPolicy> {
+    let name = HSTRING::from("Windows.Media.Internal.AudioPolicyConfig");
+    // Both have the same parts in the same places.
+    unsafe { RoGetActivationFactory(&name).or_else(|_| RoGetActivationFactory::<IOwnPolicyBefore>(&name).map(|before| IOwnPolicy::from_raw(before.into_raw()))) }
+}
+
+impl IOwnPolicy {
+    /// The output a program was given, if it was.
+    fn own(&self, process: u32) -> Result<Option<String>> {
+        let mut name = HSTRING::new();
+        unsafe { self.get_own(process, eRender, eMultimedia, (&raw mut name).cast()).ok()? };
+        let name = name.to_string();
+        Ok((!name.is_empty()).then(|| name.trim_start_matches(OWN_START).trim_end_matches(OWN_END).to_owned()))
+    }
+
+    fn give(&self, process: u32, output: Option<&str>) -> Result<()> {
+        let name = output.map(|id| HSTRING::from(format!("{OWN_START}{id}{OWN_END}"))).unwrap_or_default();
+        // It stays ours, and an empty one is nothing at all.
+        let raw = || unsafe { core::mem::transmute_copy::<HSTRING, *mut core::ffi::c_void>(&name) };
+        unsafe {
+            self.set_own(process, eRender, eMultimedia, raw()).ok()?;
+            self.set_own(process, eRender, eConsole, raw()).ok()?;
+            // Calls belong to the program as well. Windows' own mixer leaves them out, so nothing depends on it.
+            let _ = self.set_own(process, eRender, eCommunications, raw());
+        }
+        Ok(())
+    }
+}
 
 /// Hears from Windows. It only passes on that there's something to look at: these calls come on Windows' own threads.
 #[implement(IMMNotificationClient, IAudioSessionNotification, IAudioSessionEvents, IAudioEndpointVolumeCallback)]
@@ -176,6 +233,8 @@ impl Drop for Talk {
 
 struct Session {
     stream: Stream,
+    /// Which process made it, or 0 if nobody knows.
+    process: u32,
     control: IAudioSessionControl2,
     volume: ISimpleAudioVolume,
     meter: IAudioMeterInformation,
@@ -343,6 +402,21 @@ fn level(of: &IAudioEndpointVolume) -> Option<Whole> {
     unsafe { Some(Whole { volume: mix::percent(of.GetMasterVolumeLevelScalar().ok()?), muted: of.GetMute().ok()?.as_bool() }) }
 }
 
+/// A program that was given another output a moment ago.
+struct Going {
+    /// Where to. Without one of its own, that's where all others are.
+    to: Option<String>,
+    own: bool,
+    since: u64,
+    /// What it played with at the time. Most programs take those along, but some go on with them until they're started again.
+    before: Vec<String>,
+    /// How loud it was. Windows keeps that for each output, and nobody wants to be startled by the new one.
+    volume: f32,
+}
+
+/// How many seconds a program gets to move before that's said.
+const MOVES: u64 = 2;
+
 struct Sound {
     devices: IMMDeviceEnumerator,
     ear: mpsc::Sender<Ask>,
@@ -369,6 +443,10 @@ struct Sound {
     trouble: bool,
     /// Made anew each time. Tests have their own, so that they never change this PC's output.
     policy: fn() -> Result<IPolicyConfig>,
+    own_policy: fn() -> Result<IOwnPolicy>,
+    /// Kept while it works, as it's asked about every program at every look.
+    owns: Option<IOwnPolicy>,
+    going: HashMap<String, Going>,
     routes: Routes,
     /// Everything there was the last time, to ask Sonar again when that changes. Tests don't ask the real one.
     before: Vec<String>,
@@ -389,12 +467,12 @@ impl Sound {
             // For as long as the program runs.
             devices.RegisterEndpointNotificationCallback(&hears)?;
             std::mem::forget(hears);
-            Ok(Self { ask_sonar, ..Self::on(devices, ear, calls, || CoCreateInstance(&POLICY_CONFIG, None, CLSCTX_ALL)) })
+            Ok(Self { ask_sonar, own_policy, ..Self::on(devices, ear, calls, || CoCreateInstance(&POLICY_CONFIG, None, CLSCTX_ALL)) })
         }
     }
 
     fn on(devices: IMMDeviceEnumerator, ear: mpsc::Sender<Ask>, calls: BTreeMap<String, String>, policy: fn() -> Result<IPolicyConfig>) -> Self {
-        Self { devices, ear, places: HashMap::new(), sessions: BTreeMap::new(), names: HashMap::new(), mixers: HashMap::new(), hushed: HashMap::new(), talk: None, calls_talk: None, rules: Rules::default(), calls, begun: Instant::now(), #[cfg(test)] skipped: 0, refused: false, trouble: false, policy, routes: Routes::new(), before: Vec::new(), ask_sonar: |_| () }
+        Self { devices, ear, places: HashMap::new(), sessions: BTreeMap::new(), names: HashMap::new(), mixers: HashMap::new(), hushed: HashMap::new(), talk: None, calls_talk: None, rules: Rules::default(), calls, begun: Instant::now(), #[cfg(test)] skipped: 0, refused: false, trouble: false, policy, own_policy: || Err(E_NOTIMPL.into()), owns: None, going: HashMap::new(), routes: Routes::new(), before: Vec::new(), ask_sonar: |_| () }
     }
 
     /// In seconds since the start.
@@ -506,8 +584,12 @@ impl Sound {
                 if let Some(on) = self.hushed.get(&mix::key(&path)) {
                     let _ = volume.SetMute(*on, &OURS);
                 }
+                if let Some(going) = self.going.get(&mix::key(&path)).filter(|going| going.to.as_deref() == Some(output)) {
+                    let _ = volume.SetMasterVolume(going.volume, &OURS);
+                }
+                let process = control.GetProcessId().unwrap_or(0);
                 let stream = Stream { path, output: output.to_owned(), volume: 1.0, muted: volume.GetMute().is_ok_and(BOOL::as_bool), playing: false, heard };
-                self.sessions.insert(name.clone(), Session { stream, control, volume, meter, ear });
+                self.sessions.insert(name.clone(), Session { stream, process, control, volume, meter, ear });
             }
             if let Some(session) = self.sessions.get_mut(&name) {
                 let stream = &mut session.stream;
@@ -553,9 +635,109 @@ impl Sound {
                 self.names.insert(stream.path.clone(), program_name(&stream.path));
             }
         }
-        let apps = mix::apps(&streams, &outputs, current.as_deref(), (now, self.rules.stays), &self.rules.hidden, |path| self.names.get(path).cloned().unwrap_or_default());
+        let mut apps = mix::apps(&streams, &outputs, current.as_deref(), (now, self.rules.stays), &self.rules.hidden, |path| self.names.get(path).cloned().unwrap_or_default());
+        let undone = if self.rules.own {
+            for app in &mut apps {
+                app.own = self.own_of(&app.key).ok().flatten();
+                app.late = self.is_late(&app.key, current.as_deref(), now);
+            }
+            Vec::new()
+        } else {
+            self.take_back()
+        };
         self.listen_to_mic(mic.as_deref());
-        State { apps, whole: self.whole(current.as_deref()), talk: self.talk(), outputs, current, mics, mic, refused: self.refused, every: false }
+        State { undone, apps, whole: self.whole(current.as_deref()), talk: self.talk(), outputs, current, mics, mic, refused: self.refused, every: false }
+    }
+
+    /// Every process that plays for a program.
+    fn processes_of(&self, key: &str) -> BTreeSet<u32> {
+        self.sessions.values().filter(|s| s.process != 0 && mix::key(&s.stream.path) == key).map(|s| s.process).collect()
+    }
+
+    fn owns(&mut self) -> Result<IOwnPolicy> {
+        if self.owns.is_none() {
+            self.owns = Some((self.own_policy)()?);
+        }
+        self.owns.clone().ok_or_else(|| E_NOTIMPL.into())
+    }
+
+    /// The output that a program was given, here or in Windows. Windows has it by the program's file, so any of its processes will do.
+    fn own_of(&mut self, key: &str) -> Result<Option<String>> {
+        let owns = self.owns()?;
+        let mut answer = Err(E_NOTIMPL.into());
+        for process in self.processes_of(key) {
+            answer = owns.own(process);
+            if answer.is_ok() {
+                return answer;
+            }
+        }
+        // It may be Windows' sound that was started again, and then this one is dead.
+        self.owns = None;
+        answer
+    }
+
+    /// Whether a program still plays where it was, a while after it was given another output.
+    fn is_late(&mut self, key: &str, current: Option<&str>, now: u64) -> bool {
+        let Some(going) = self.going.get(key) else { return false };
+        // The rest may have gone elsewhere since.
+        let to = if going.own { going.to.as_deref() } else { current };
+        let stays = going.before.iter().filter_map(|name| self.sessions.get(name)).any(|s| s.stream.playing && Some(s.stream.output.as_str()) != to);
+        let waits = now < going.since + MOVES;
+        if !stays && !waits {
+            self.going.remove(key);
+        }
+        stays && !waits
+    }
+
+    /// Until somebody has to look again because of that, in seconds.
+    fn until_late(&self, now: u64) -> Option<u64> {
+        self.going.values().map(|going| going.since + MOVES).filter(|at| *at > now).map(|at| at - now).min()
+    }
+
+    /// Gives a program its own output, or takes it away. False if Windows doesn't.
+    fn give(&mut self, key: &str, to: Option<&str>) -> bool {
+        let Ok(owns) = self.owns() else { return false };
+        // One that has just ended doesn't count.
+        let given = self.processes_of(key).into_iter().filter(|process| owns.give(*process, to).is_ok()).count();
+        // It's undocumented too, so here as well its word isn't enough.
+        if given == 0 || self.own_of(key).ok().as_ref().map(Option::as_deref) != Some(to) {
+            return false;
+        }
+        let volume = self.sessions_of(key).first().map_or(1.0, |s| s.stream.volume);
+        let own = to.is_some();
+        let to = to.map(str::to_owned).or_else(|| self.default(eMultimedia));
+        let its = || self.sessions.iter().filter(|(_, s)| mix::key(&s.stream.path) == key);
+        for (_, session) in its().filter(|(_, s)| Some(&s.stream.output) == to.as_ref() && !s.stream.playing) {
+            let _ = unsafe { session.volume.SetMasterVolume(volume, &OURS) };
+        }
+        let before = its().filter(|(_, s)| s.stream.playing).map(|(name, _)| name.clone()).collect();
+        self.going.insert(key.to_owned(), Going { to, own, since: self.now(), before, volume });
+        true
+    }
+
+    /// Programs that were given an output here lose it once that's switched off, unless they were given another one elsewhere since. Those
+    /// that don't run have to wait. Says which are done.
+    fn take_back(&mut self) -> Vec<String> {
+        self.going.clear();
+        let mut done = Vec::new();
+        for (key, output) in self.rules.given.clone() {
+            if self.processes_of(&key).is_empty() {
+                continue;
+            }
+            match self.own_of(&key) {
+                Ok(Some(own)) if own == output => {
+                    if !self.give(&key, None) {
+                        continue;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => continue,
+            }
+            self.rules.given.remove(&key);
+            done.push(key);
+        }
+        self.going.clear();
+        done
     }
 
     fn whole(&self, current: Option<&str>) -> Whole {
@@ -672,6 +854,7 @@ impl Sound {
                         s.stream.muted = *on;
                     }
                 }
+                Ask::Own(key, to) => self.refused = !self.give(key, to.as_deref()),
                 Ask::WholeMute(on) => drop(whole().map(|w| w.SetMute(*on, &OURS))),
                 Ask::TalkVolume(to) => return self.talk.as_ref().is_some_and(|t| t.whole.SetMasterVolumeLevelScalar(f32::from(*to) / 100.0, &OURS).is_ok()),
                 Ask::TalkMute(on) => self.talk.iter().chain(&self.calls_talk).for_each(|t| drop(t.whole.SetMute(*on, &OURS))),
@@ -738,6 +921,7 @@ fn expect(state: &mut State, ask: &Ask) {
         Ask::Input(id) => state.mic = Some(id.clone()),
         Ask::Volume(key, to) => state.apps.iter_mut().filter(|app| app.key == *key).for_each(|app| app.volume = *to),
         Ask::Mute(key, on) => state.apps.iter_mut().filter(|app| app.key == *key).for_each(|app| app.muted = *on),
+        Ask::Own(key, to) => state.apps.iter_mut().filter(|app| app.key == *key).for_each(|app| (app.own, app.late) = (to.clone(), false)),
         Ask::WholeVolume(to) => state.whole.volume = *to,
         Ask::WholeMute(on) => state.whole.muted = *on,
         Ask::TalkVolume(to) => state.talk.volume = *to,
@@ -841,7 +1025,7 @@ impl<F: Fn(&BTreeMap<String, String>)> Desk<F> {
         self.tries = if self.sound.trouble { self.tries + 1 } else { 0 };
         let again = if self.sound.trouble { pause(self.tries - 1) } else { None };
         let streams: Vec<Stream> = self.sound.sessions.values().map(|session| session.stream.clone()).collect();
-        let goes = mix::until_one_goes(&streams, self.sound.now(), self.sound.rules.stays).map(Duration::from_secs);
+        let goes = mix::until_one_goes(&streams, self.sound.now(), self.sound.rules.stays).into_iter().chain(self.sound.until_late(self.sound.now())).min().map(Duration::from_secs);
         self.wake = again.into_iter().chain(goes).min().map(|long| Instant::now() + long);
         // The popup already shows what it asked for since, so that stays.
         let mut show = fresh.clone();

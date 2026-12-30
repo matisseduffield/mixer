@@ -5,10 +5,11 @@
 
 - **Switch** where sound comes out and which microphone is used, right in the popup. Double-click the icon to swap your two favourites.
 - **Set a volume** for each app that's playing. Click its logo to mute it, or the microphone at the top.
+- **Give an app its own output,** like music on the speakers. Switch it on in the settings, then right-click the app.
 - **Shortcuts** to open Mixer, swap the output or mute the microphone.
 - **Name your devices,** and choose which ones and which apps show up.
 
-<p align="center"><img src="docs/moving.webp" width="100%" align="top" alt="Mixer moving: a volume for each app, and where the sound goes"><img src="docs/output.webp" width="33.33%" align="top" alt="Outputs: Headset or speakers"><img src="docs/input.webp" width="33.33%" align="top" alt="Microphones: Switch or turn up"><img src="docs/mute.webp" width="33.33%" align="top" alt="Mute: Click an app's logo"><img src="docs/apps.webp" width="100%" align="top" alt="Your apps: Hide the ones you never touch"></p>
+<p align="center"><img src="docs/moving.webp" width="100%" align="top" alt="Mixer moving: a volume for each app, and where the sound goes"><img src="docs/output.webp" width="33.33%" align="top" alt="Outputs: Headset or speakers"><img src="docs/input.webp" width="33.33%" align="top" alt="Microphones: Switch or turn up"><img src="docs/mute.webp" width="33.33%" align="top" alt="Mute: Click an app's logo"><img src="docs/own.webp" width="100%" align="top" alt="An output for each app: Switch it on in the settings, then right-click an app"><img src="docs/apps.webp" width="100%" align="top" alt="Your apps: Hide the ones you never touch"></p>
 
 Windows may warn the first time, because the program isn't signed: choose **More info**, then **Run anyway**.
 

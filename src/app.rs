@@ -40,6 +40,10 @@ const SWITCH: f32 = 50.0;
 const CHIP: f32 = 40.0;
 /// Between the two buttons, and from them to their list.
 const BESIDE: f32 = 6.0;
+/// The badge on a program's logo that says it plays somewhere of its own.
+const BADGE: f32 = 14.0;
+/// From the list under a program's row to the next one.
+const UNDER: f32 = 4.0;
 /// Around the rows of that list.
 const AROUND: f32 = 4.0;
 /// Rows of it in view.
@@ -106,6 +110,11 @@ pub struct App {
     shown: bool,
     /// How much of it there is by now, with the gap over it.
     drawer: f32,
+    /// The same for the list under a program's row: whose is wanted, whose is there, and how much of it. Another one waits until the last
+    /// has closed.
+    open_at: Option<String>,
+    shown_at: Option<String>,
+    under: f32,
     /// Drawn, but nobody has seen it yet: everything's still at its start.
     unseen: bool,
     /// Started with Windows, and not opened since.
@@ -194,6 +203,9 @@ impl App {
             list: None,
             shown: false,
             drawer: 0.0,
+            open_at: None,
+            shown_at: None,
+            under: 0.0,
             unseen: true,
             waiting: false,
             watching: false,
@@ -230,9 +242,9 @@ impl App {
                     // pointer. Nor should something still have the focus from last time.
                     ctx.input_mut(|i| i.pointer = Default::default());
                     ctx.memory_mut(|m| m.stop_text_input());
-                    (self.waiting, self.unseen, self.problem, self.list) = (false, true, false, None);
-                    [drawer(), passed(false, false), passed(false, true), passed(true, false), passed(true, true)].into_iter().for_each(|id| motion::jump(ctx, id, 0.0));
-                    self.drawer = 0.0;
+                    (self.waiting, self.unseen, self.problem, self.list, self.open_at, self.shown_at) = (false, true, false, None, None, None);
+                    [drawer(), under(), passed(false, false), passed(false, true), passed(true, false), passed(true, true)].into_iter().for_each(|id| motion::jump(ctx, id, 0.0));
+                    (self.drawer, self.under) = (0.0, 0.0);
                     (self.opened, self.had_focus) = (Instant::now(), false);
                     self.watch(true);
                     let moved = {
@@ -326,6 +338,25 @@ impl App {
         self.reader.ask(Ask::Input(id));
     }
 
+    /// Gives a program its own output, or the same as all others.
+    fn give(&mut self, key: &str, to: Option<String>) {
+        if self.rows.iter().any(|row| row.key == key && row.own == to) {
+            return;
+        }
+        {
+            let mut kept = self.reader.kept.lock().unwrap();
+            match &to {
+                Some(id) => kept.given.insert(key.to_owned(), id.clone()),
+                None => kept.given.remove(key),
+            };
+        }
+        self.change(key, |app| (app.own, app.late) = (to.clone(), false));
+        self.reader.ask(Ask::Own(key.to_owned(), to));
+        self.save();
+        self.reader.tell_rules();
+        self.ring(Chime::Swap, Duration::from_millis(250));
+    }
+
     /// Mutes the microphone or not, or whichever it isn't now.
     fn hush(&mut self, on: Option<bool>) {
         let on = {
@@ -417,7 +448,7 @@ impl App {
         let mut size = window_size(self.page, self.many());
         if self.page == Page::Main {
             // While the list closes, the window stays: it's see-through where nothing's drawn, and changing its size takes long.
-            size.y += self.extra(state) + self.drawer.max(self.drawn_out(state));
+            size.y += self.extra(state) + self.drawer.max(self.drawn_out(state)) + self.under.max(self.opened_out(state));
         }
         if self.page == Page::Menu && notice::offer(&self.updates).is_some() {
             size.y += OPTION;
@@ -443,6 +474,24 @@ impl App {
     /// How high the list under the buttons is once it's open, with the gap over it.
     fn drawn_out(&self, state: &State) -> f32 {
         self.list.map_or(0.0, |input| BESIDE + 2.0 * AROUND + OPTION * self.choices(state, input) as f32 + if self.has_level(state, input) { ROW } else { 0.0 })
+    }
+
+    /// The same for the list under a program's row.
+    fn opened_out(&self, state: &State) -> f32 {
+        let open = self.shown_at.is_some() && self.shown_at == self.open_at;
+        if open { 2.0 * AROUND + UNDER + OPTION * self.places(state) as f32 } else { 0.0 }
+    }
+
+    /// The program whose list that is.
+    fn at(&self) -> Option<&Row> {
+        self.rows.iter().find(|row| self.shown_at.as_ref() == Some(&row.key))
+    }
+
+    /// How many rows of it are in view.
+    fn places(&self, state: &State) -> usize {
+        let rest = window_size(Page::Main, self.many()).y - 2.0 * ROOM + self.extra(state) + 2.0 * AROUND + UNDER;
+        let room = ((self.tall - rest) / OPTION).max(2.0) as usize;
+        (1 + state.choices_for(self.at().and_then(|row| row.own.as_deref())).len()).min(CHOICES).min(room)
     }
 
     /// How many rows of that list are in view.
@@ -481,15 +530,21 @@ impl App {
     /// Whether a row is more than one away from what's in view. The very next one has to be there for the keyboard to get to it, and
     /// that may be quicker than the list, so where the list is going counts as well.
     fn far(&self, which: usize, at: usize, each: f32, scroll: f32, list: Rect) -> bool {
-        let top = at as f32 * each;
+        self.far_from(which, at as f32 * each, each, scroll, list)
+    }
+
+    fn far_from(&self, which: usize, top: f32, each: f32, scroll: f32, list: Rect) -> bool {
         [scroll, self.scroll[which]].iter().all(|scroll| top + each < scroll - 1.0 || top > scroll + list.height() + 1.0)
     }
 
     /// When the keyboard gets to a row that's out of view, the list goes along.
     fn reveal(&mut self, ctx: &egui::Context, which: usize, list: Rect, at: usize, each: f32, parts: &[Id]) {
+        self.reveal_from(ctx, which, list, at as f32 * each, each, parts);
+    }
+
+    fn reveal_from(&mut self, ctx: &egui::Context, which: usize, list: Rect, top: f32, each: f32, parts: &[Id]) {
         let focus = ctx.memory(|m| m.focused());
         if focus != self.focus && focus.is_some_and(|id| parts.contains(&id)) {
-            let top = at as f32 * each;
             self.scroll[which] = self.scroll[which].min(top).max(top + each - list.height()).max(0.0);
             ctx.request_repaint();
         }
@@ -545,12 +600,20 @@ impl App {
             }
         }
         if self.page != Page::Main {
-            self.list = None;
+            (self.list, self.open_at) = (None, None);
         }
         self.drawer = motion::near(&ctx, motion::follow(&ctx, drawer(), self.drawn_out(&state), motion::SMOOTH));
+        self.under = motion::near(&ctx, motion::follow(&ctx, under(), self.opened_out(&state), motion::SMOOTH));
+        if self.under == 0.0 && self.shown_at != self.open_at {
+            // The last one has closed. Another that's waiting for its turn starts at its top.
+            self.shown_at = self.open_at.clone();
+            self.scroll[1] = 0.0;
+            motion::jump(&ctx, scrolled(1), 0.0);
+            ctx.request_repaint();
+        }
         let whole = self.whole(&state);
         // It's drawn against the bar, wherever the window is by now: when that grows, nothing below the list moves.
-        let seen = whole - vec2(0.0, if self.page == Page::Main { self.drawer.max(self.drawn_out(&state)) - self.drawer } else { 0.0 });
+        let seen = whole - vec2(0.0, if self.page == Page::Main { self.drawer.max(self.drawn_out(&state)) - self.drawer + self.under.max(self.opened_out(&state)) - self.under } else { 0.0 });
         let top = if platform::hangs() { 0.0 } else { motion::near(&ctx, ctx.content_rect().height() - seen.y) };
         let sheet = Rect::from_min_size(pos2(0.0, top), seen).shrink(ROOM);
         let (focused, escape, beside) = ctx.input(|i| {
@@ -563,10 +626,10 @@ impl App {
             self.had_focus = true;
             platform::has_focus();
         }
-        let back = escape && (self.list.is_some() || self.page == Page::News);
+        let back = escape && (self.list.is_some() || self.open_at.is_some() || self.page == Page::News);
         let escape = escape && !back;
         if back {
-            (self.list, self.page) = (None, Page::Main);
+            (self.list, self.open_at, self.page) = (None, None, Page::Main);
         }
         if escape || beside || left {
             self.close();
@@ -662,6 +725,7 @@ impl App {
             if pressed {
                 self.list = if self.list == Some(input) { None } else { Some(input) };
                 if self.list.is_some() {
+                    self.open_at = None;
                     self.shown = input;
                     self.scroll[1] = 0.0;
                     motion::jump(ui.ctx(), scrolled(1), 0.0);
@@ -727,7 +791,7 @@ impl App {
         let now = if input { state.talk } else { state.whole };
         let kind = if input { Kind::Mic } else { state.chosen().map_or(Kind::Speakers, |o| state.face(o).kind) };
         let (key, name) = if input { ("/mic", "Microphone") } else { ("/all", "All sound") };
-        let shown = Line { key, name, volume: now.volume, muted: now.muted, peak: 0.0, named, foot };
+        let shown = Line { key, name, volume: now.volume, muted: now.muted, peak: 0.0, named, foot, own: None, late: false, open: false };
         match (line(ui, rect, &shown, Mark::Drawing(kind), self.feel(open)), input) {
             (Some(Change::Volume(to)), false) => {
                 self.reader.state.lock().unwrap().whole.volume = to;
@@ -758,35 +822,95 @@ impl App {
         if self.prefs.whole {
             self.level(ui, first, state, false, self.prefs.names, false, open);
         }
-        let list = Rect::from_min_size(first.min + vec2(0.0, self.over_all()), vec2(WIDTH, ROW * self.many() as f32));
-        // The wheel changes volumes, but over the logos it goes through the rows.
-        let scroll = self.roll(ui, 0, sheet, list, ROW * self.rows.len() as f32, ROW, list.with_max_x(list.left() + 50.0));
+        let list = Rect::from_min_size(first.min + vec2(0.0, self.over_all()), vec2(WIDTH, ROW * self.many() as f32 + self.under));
+        // The wheel changes volumes, but over the logos it goes through the rows. Not over the list between them.
+        let logos = list.with_max_x(list.left() + 50.0);
+        let scroll = self.roll(ui, 0, sheet, list, ROW * self.rows.len() as f32 + self.under, ROW, logos);
+        let open_at = self.rows.iter().position(|row| self.shown_at.as_ref() == Some(&row.key));
         ui.scope(|ui| {
             ui.set_clip_rect(list.intersect(ui.clip_rect()));
             for (at, row) in self.rows.clone().into_iter().enumerate() {
-                let rect = Rect::from_min_size(list.min + vec2(0.0, motion::near(ui.ctx(), at as f32 * ROW - scroll)), vec2(WIDTH, ROW));
-                if self.far(0, at, ROW, scroll, list) {
+                let down = at as f32 * ROW + if open_at.is_some_and(|open| at > open) { self.under } else { 0.0 };
+                let rect = Rect::from_min_size(list.min + vec2(0.0, motion::near(ui.ctx(), down - scroll)), vec2(WIDTH, ROW));
+                if open_at == Some(at) && self.under > 0.0 {
+                    self.places_under(ui, rect, &row, state);
+                }
+                if self.far_from(0, down, ROW, scroll, list) {
                     continue;
                 }
                 let id = Id::unique(("row", row.key.as_str()));
                 let logo = self.logo(ui.ctx(), &row);
-                let name = row.elsewhere.as_ref().map_or(row.name.clone(), |place| format!("{} · {place}", row.name));
-                let shown = Line { key: &row.key, name: &name, volume: row.volume, muted: row.muted, peak: row.peak, named: self.prefs.names, foot: false };
+                let own = row.own.as_ref().filter(|_| self.prefs.own).and_then(|id| state.output(id)).map(|one| state.face(one));
+                let place = if row.late { Some("restart to move") } else { row.elsewhere.as_deref().or(own.as_ref().map(|own| own.name.as_str())) };
+                let name = place.map_or(row.name.clone(), |place| format!("{} · {place}", row.name));
+                let open_here = self.open_at.as_ref() == Some(&row.key);
+                let shown = Line { key: &row.key, name: &name, volume: row.volume, muted: row.muted, peak: row.peak, named: self.prefs.names, foot: false, own: own.map(|own| own.kind), late: row.late, open: open_here };
                 match line(ui, rect, &shown, logo.as_ref().map_or(Mark::Letter, Mark::Logo), self.feel(cascade(open, at.saturating_sub((scroll / ROW) as usize)))) {
                     Some(Change::Volume(to)) => {
                         self.change(&row.key, |app| app.volume = to);
-                        self.reader.ask(Ask::Volume(row.key, to));
+                        self.reader.ask(Ask::Volume(row.key.clone(), to));
                     }
                     Some(Change::Mute(on)) => {
                         self.change(&row.key, |app| app.muted = on);
-                        self.reader.ask(Ask::Mute(row.key, on));
+                        self.reader.ask(Ask::Mute(row.key.clone(), on));
                         self.ring(if on { Chime::Mute } else { Chime::Unmute }, Duration::ZERO);
                     }
                     Some(Change::Rest) | None => {}
                 }
-                self.reveal(ui.ctx(), 0, list, at, ROW, &[id.with("logo"), id.with("slider")]);
+                if self.prefs.own && asks_for_more(ui, rect, id) {
+                    self.list = None;
+                    self.open_at = if open_here { None } else { Some(row.key.clone()) };
+                    ui.ctx().request_repaint();
+                }
+                self.reveal_from(ui.ctx(), 0, list, down, ROW, &[id.with("logo"), id.with("slider")]);
             }
         });
+    }
+
+    /// The outputs that a program can have for itself, in a list right under its row.
+    fn places_under(&mut self, ui: &mut egui::Ui, row: Rect, app: &Row, state: &State) {
+        let seen = Rect::from_min_size(pos2(row.left() + MARGIN, row.bottom()), vec2(WIDTH - 2.0 * MARGIN, (self.under - UNDER).max(0.0)));
+        ui.painter().rect_filled(seen, CornerRadius::same(11), CARD);
+        let choices = state.choices_for(app.own.as_deref());
+        let list = Rect::from_min_size(seen.min + Vec2::splat(AROUND), vec2(seen.width() - 2.0 * AROUND, OPTION * self.places(state) as f32));
+        let mut chosen = None;
+        ui.scope(|ui| {
+            ui.set_clip_rect(seen.shrink(1.0).intersect(ui.clip_rect()));
+            let scroll = self.roll(ui, 1, seen.expand2(vec2(2.0, 0.0)), list, OPTION * (1 + choices.len()) as f32, OPTION, list);
+            ui.set_clip_rect(list.intersect(ui.clip_rect()));
+            for (at, one) in [None].into_iter().chain(choices.into_iter().map(Some)).enumerate() {
+                let rect = Rect::from_min_size(list.min + vec2(0.0, motion::near(ui.ctx(), at as f32 * OPTION - scroll)), vec2(list.width(), OPTION));
+                if self.far(1, at, OPTION, scroll, list) {
+                    continue;
+                }
+                let key = format!("own {}", one.map_or("", |one| one.id.as_str()));
+                let id = one.map(|one| one.id.clone());
+                let pressed = match one {
+                    Some(one) => choice(ui, rect, &key, &state.face(one), false, app.own == id, one.off),
+                    // Its drawing is that of where the rest goes, without the colour.
+                    None => {
+                        let rest = state.chosen().map(|one| state.face(one));
+                        let face = Face { kind: rest.as_ref().map_or(Kind::Speakers, |rest| rest.kind), name: "Same as the rest".into(), under: rest.map_or(String::new(), |rest| rest.name) };
+                        choice_of(ui, rect, &key, &face, false, app.own.is_none(), false, Some(parts::GREY))
+                    }
+                };
+                if pressed {
+                    chosen = Some(id);
+                }
+                self.reveal(ui.ctx(), 1, list, at, OPTION, &[Id::unique(("choice", key.as_str()))]);
+            }
+        });
+        if ui.rect_contains_pointer(seen) && ui.input(|i| i.pointer.secondary_clicked()) {
+            // The row went up when it opened, so this is where the pointer still is.
+            self.open_at = None;
+        }
+        if let Some(to) = chosen {
+            self.open_at = None;
+            self.give(&app.key, to);
+            if self.prefs.close_after {
+                self.close();
+            }
+        }
     }
 
     fn change(&mut self, key: &str, how: impl Fn(&mut Row)) {
@@ -901,6 +1025,10 @@ fn opening() -> Id {
 
 fn scrolled(which: usize) -> Id {
     Id::unique(("scroll", which))
+}
+
+fn under() -> Id {
+    Id::unique("under")
 }
 
 fn drawer() -> Id {
@@ -1039,6 +1167,12 @@ fn top_button(ui: &egui::Ui, rect: Rect, input: bool, face: Option<Face>, muted:
 
 /// A row of the list under the buttons.
 fn choice(ui: &egui::Ui, rect: Rect, key: &str, face: &Face, input: bool, on: bool, off: bool) -> bool {
+    choice_of(ui, rect, key, face, input, on, off, None)
+}
+
+/// The same with another colour for its tile.
+#[allow(clippy::too_many_arguments)]
+fn choice_of(ui: &egui::Ui, rect: Rect, key: &str, face: &Face, input: bool, on: bool, off: bool, colour: Option<Color32>) -> bool {
     let id = Id::unique(("choice", key));
     let answer = ui.interact(rect, id, Sense::click());
     answer.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, format!("{} {}", face.name, face.under)));
@@ -1060,7 +1194,7 @@ fn choice(ui: &egui::Ui, rect: Rect, key: &str, face: &Face, input: bool, on: bo
     let there = if off { 0.45 } else { 1.0 };
     let square = Rect::from_center_size(rect.left_center() + vec2(19.0, 0.0), Vec2::splat(25.0));
     let kind = face.kind;
-    painter.rect_filled(square, CornerRadius::same(7), tone(kind).gamma_multiply(there));
+    painter.rect_filled(square, CornerRadius::same(7), colour.unwrap_or_else(|| tone(kind)).gamma_multiply(there));
     sketch(painter, square.center(), if input && kind != Kind::Headset { Kind::Mic } else { kind }, 15.0, 1.6, Color32::WHITE.gamma_multiply(there));
     // The tick has its place only where it is, so that the rest has more room.
     let end = rect.right() - 10.0 - 21.0 * lit;
@@ -1095,6 +1229,12 @@ struct Line<'a> {
     named: bool,
     /// At the foot of a list, which already says what it's for.
     foot: bool,
+    /// What it plays on, if that's an output of its own.
+    own: Option<Kind>,
+    /// Whether it hasn't gone there yet.
+    late: bool,
+    /// Whether the list under it is open.
+    open: bool,
 }
 
 enum Mark<'a> {
@@ -1138,7 +1278,8 @@ fn line(ui: &egui::Ui, rect: Rect, row: &Line, face: Mark, feel: Feel) -> Option
     if button.clicked() {
         change = Some(Change::Mute(!row.muted));
     }
-    let track = Rect::from_min_max(pos2(left + 56.0, y - 2.5), pos2(left + if feel.numbers { 250.0 } else { 286.0 }, y + 2.5));
+    let end = left + 286.0;
+    let track = Rect::from_min_max(pos2(left + 56.0, y - 2.5), pos2(end - if feel.numbers { 36.0 } else { 0.0 }, y + 2.5));
     // The knob stays inside at both ends, so it's never close to the logo or the number.
     let (first, last) = (track.left() + KNOB, track.right() - KNOB);
     let slider = ui.interact(track.expand2(vec2(9.0, 15.0)), id.with("slider"), Sense::click_and_drag());
@@ -1152,7 +1293,7 @@ fn line(ui: &egui::Ui, rect: Rect, row: &Line, face: Mark, feel: Feel) -> Option
     if !in_view(ui, rect) {
         return change;
     }
-    let lit = motion::turn(ctx, id.with("lit"), button.hovered() || button.has_focus(), motion::QUICK);
+    let lit = motion::turn(ctx, id.with("lit"), row.open || button.hovered() || button.has_focus(), motion::QUICK);
     if lit > 0.0 {
         painter.rect_filled(Rect::from_center_size(logo.center(), Vec2::splat(30.0 + 5.0 * lit)), CornerRadius::same(10), white(18).gamma_multiply(lit));
     }
@@ -1173,6 +1314,8 @@ fn line(ui: &egui::Ui, rect: Rect, row: &Line, face: Mark, feel: Feel) -> Option
             sketch(painter, logo.center(), kind, 14.5 * (1.0 - 0.1 * pressed), 1.6, Color32::WHITE.gamma_multiply(shine));
         }
     }
+
+    own_mark(ui, id, logo.right_bottom() - Vec2::splat(3.5), row, shine);
 
     let mut to = f32::from(row.volume);
     let held = slider.is_pointer_button_down_on() && ctx.input(|i| i.pointer.button_down(PointerButton::Primary));
@@ -1203,11 +1346,15 @@ fn line(ui: &egui::Ui, rect: Rect, row: &Line, face: Mark, feel: Feel) -> Option
     }
 
     // The logo says enough until it's pointed at. Then the name appears over the slider, and nothing moves out of its way: a row
-    // that jumps under the pointer looks broken. One that always has a name has its slider lower to begin with.
-    let (over, lower) = if row.named { (9.5, 6.0) } else { (14.5, 0.0) };
-    let named = if row.named { 1.0 } else { motion::turn(ctx, id.with("named"), !row.foot && (pointed || button.has_focus() || slider.has_focus()), motion::QUICK) };
+    // that jumps under the pointer looks broken. One that always has a name has its slider lower to begin with. The knob passes right
+    // under the words, so they're as high as the row allows.
+    let (over, lower) = if row.named { (10.0, 6.0) } else { (16.0, 0.0) };
+    let named = if row.named { 1.0 } else { motion::turn(ctx, id.with("named"), !row.foot && (row.open || pointed || button.has_focus() || slider.has_focus()), motion::QUICK) };
     if named > 0.0 {
         let galley = cut(painter, row.name, 12.0, track.width(), QUIET.gamma_multiply(named));
+        // They may reach a little over the row, and so over the list for the first one.
+        let mut painter = painter.clone();
+        painter.set_clip_rect(painter.clip_rect().with_min_y(painter.clip_rect().top() - 2.0));
         painter.galley(pos2(track.left(), motion::near(ctx, y - over - galley.size().y / 2.0)), galley, QUIET);
     }
     let y = y + lower;
@@ -1243,8 +1390,45 @@ fn line(ui: &egui::Ui, rect: Rect, row: &Line, face: Mark, feel: Feel) -> Option
         return change;
     }
     let number = if row.muted { "–".to_owned() } else { to.to_string() };
-    painter.text(pos2(left + 286.0, y), Align2::RIGHT_CENTER, number, medium(13.0), QUIET.lerp_to_gamma(TEXT, grown));
+    painter.text(pos2(end, y), Align2::RIGHT_CENTER, number, medium(13.0), QUIET.lerp_to_gamma(TEXT, grown));
     change
+}
+
+/// On the corner of a program's logo: what it plays on, if that's an output of its own. Only a dot until it has gone there.
+fn own_mark(ui: &egui::Ui, id: Id, middle: Pos2, row: &Line, shine: f32) {
+    let (ctx, painter) = (ui.ctx(), ui.painter());
+    let there = motion::turn(ctx, id.with("own"), row.own.is_some() && !row.late, motion::QUICK);
+    let late = motion::turn(ctx, id.with("late"), row.late, motion::QUICK);
+    // The last one is still there while it goes.
+    let last = id.with("own kind");
+    let kind = row.own.or_else(|| ctx.data(|d| d.get_temp(last)));
+    if let Some(kind) = row.own {
+        ctx.data_mut(|d| d.insert_temp(last, kind));
+    }
+    if there > 0.0 && let Some(kind) = kind {
+        let square = Rect::from_center_size(middle, Vec2::splat(BADGE * there));
+        painter.rect_filled(square.expand(2.0 * there), CornerRadius::same((6.0 * there) as u8), look::PANEL);
+        painter.rect_filled(square, CornerRadius::same((4.0 * there) as u8), look::PANEL.lerp_to_gamma(tone(kind), shine));
+        sketch(painter, middle, kind, 9.0 * there, 1.2, Color32::WHITE.gamma_multiply(shine * there));
+    }
+    if late > 0.0 {
+        painter.circle_filled(middle, 6.0 * late, look::PANEL);
+        painter.circle_filled(middle, 4.0 * late, look::PANEL.lerp_to_gamma(AMBER, shine));
+    }
+}
+
+/// A right-click on a program's row, or the keys for that on its logo or slider. A screen reader can ask for it as well.
+fn asks_for_more(ui: &egui::Ui, rect: Rect, id: Id) -> bool {
+    use egui::accesskit::Action;
+    let ctx = ui.ctx();
+    let logo = id.with("logo");
+    ctx.accesskit_node_builder(logo, |node| node.add_action(Action::ShowContextMenu));
+    let focused = ctx.memory(|m| m.focused()).is_some_and(|at| at == logo || at == id.with("slider"));
+    let pointed = ui.rect_contains_pointer(rect.with_max_y(rect.bottom() - 0.1));
+    ctx.input(|i| {
+        let keys = i.events.iter().any(|event| matches!(event, egui::Event::Key { key, pressed: true, modifiers, .. } if *key == Key::Menu || *key == Key::F10 && modifiers.shift));
+        pointed && i.pointer.secondary_clicked() || focused && keys || i.has_accesskit_action_request(logo, Action::ShowContextMenu)
+    })
 }
 
 /// How far a name on a top button has gone by, or what's under it.

@@ -149,6 +149,10 @@ pub struct App {
     pub elsewhere: Option<String>,
     /// How loud it is right now, from 0 to 1.
     pub peak: f32,
+    /// The output that it was given for itself, by its id. Only known while that's switched on.
+    pub own: Option<String>,
+    /// It was given another output, but goes on where it was until it's started again.
+    pub late: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -171,6 +175,8 @@ pub struct State {
     pub refused: bool,
     /// Whether all of Sonar's are wanted in the lists.
     pub every: bool,
+    /// Programs that no longer have the output they were given here, by their key. See `keep::Kept::given`.
+    pub undone: Vec<String>,
 }
 
 impl State {
@@ -198,8 +204,20 @@ impl State {
     pub fn known(&self, input: bool) -> Vec<&Output> {
         let used = self.used(input);
         let mut all: Vec<&Output> = self.all(input).iter().filter(|o| self.every || !o.aside(input) || Some(&o.id) == used).collect();
-        all.sort_by_key(|o| (o.off, o.sonar().is_none(), !matches!(self.kind(o), Kind::Headset | Kind::Earbuds)));
+        all.sort_by_key(|o| self.order(o));
         all
+    }
+
+    /// What there is to choose from for one program. What it has now is always there, or else nobody could see what that is.
+    pub fn choices_for(&self, own: Option<&str>) -> Vec<&Output> {
+        let its = |o: &Output| Some(o.id.as_str()) == own;
+        let mut all: Vec<&Output> = self.outputs.iter().filter(|o| its(o) || !o.off && !o.hidden && (self.every || !o.aside(false))).collect();
+        all.sort_by_key(|o| self.order(o));
+        all
+    }
+
+    fn order(&self, one: &Output) -> (bool, bool, bool) {
+        (one.off, one.sonar().is_none(), !matches!(self.kind(one), Kind::Headset | Kind::Earbuds))
     }
 
     /// What's in use now.
@@ -338,7 +356,7 @@ pub fn apps(streams: &[Stream], outputs: &[Output], current: Option<&str>, (now,
             let playing = of(streams, &key).any(|s| s.playing);
             let heard = of(streams, &key).filter_map(|s| s.heard).max();
             let elsewhere = (Some(one.output.as_str()) != current && one.playing).then(|| outputs.iter().find(|o| o.id == one.output).map(|o| o.name.clone())).flatten();
-            let app = App { name: name(&one.path), path: one.path.clone(), volume: percent(one.volume), muted: one.muted, playing, elsewhere, peak: 0.0, key };
+            let app = App { name: name(&one.path), path: one.path.clone(), volume: percent(one.volume), muted: one.muted, playing, elsewhere, peak: 0.0, own: None, late: false, key };
             Some((playing, heard, app))
         })
         .collect();

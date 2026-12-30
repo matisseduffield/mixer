@@ -480,7 +480,7 @@ impl App {
         let mut all: Vec<Row> = state.apps.clone();
         for (key, (name, path)) in &self.prefs.hidden {
             if !is_silent(key) && all.iter().all(|row| row.key != *key) {
-                all.push(Row { key: key.clone(), name: name.clone(), path: path.clone(), volume: 0, muted: false, playing: false, elsewhere: None, peak: 0.0 });
+                all.push(Row { key: key.clone(), name: name.clone(), path: path.clone(), volume: 0, muted: false, playing: false, elsewhere: None, peak: 0.0, own: None, late: false });
             }
         }
         // Not by who played last: they would trade places under the pointer.
@@ -519,13 +519,21 @@ impl App {
         }
         y = area.bottom() + 16.0;
         let row = lines(room, y);
-        card(ui.painter(), row(0).union(row(1)));
+        card(ui.painter(), row(0).union(row(2)));
+        if item(ui, row(0), &Item { pic: Pic::Kind(Kind::Headset), colour: VIOLET, words: "An output for each app", tail: Tail::Switch(self.prefs.own), below: false }).clicked() {
+            self.prefs.own ^= true;
+            self.keep_prefs();
+        }
+        let told = motion::turn(ui.ctx(), Id::unique("own told"), self.prefs.own, motion::QUICK);
+        if told > 0.0 {
+            write_to(ui.painter(), row(0).right_center() - vec2(62.0, 0.0), "Right-click an app in the popup", medium(12.5), 260.0, QUIET.gamma_multiply(told));
+        }
         let on = QUIET_FOR.iter().position(|s| *s == self.prefs.stays);
-        if let Some(at) = choice_item(ui, row(0), (Pic::Icon(Icon::Clock), ORANGE), "Keep quiet apps for", &["1 min", "5 min", "30 min", "2 hours"], on, false) {
+        if let Some(at) = choice_item(ui, row(1), (Pic::Icon(Icon::Clock), ORANGE), "Keep quiet apps for", &["1 min", "5 min", "30 min", "2 hours"], on, true) {
             self.prefs.stays = QUIET_FOR[at];
             self.keep_prefs();
         }
-        if item(ui, row(1), &Item { pic: Pic::Icon(Icon::Windows), colour: BLUE, words: "Windows volume mixer", tail: Tail::More, below: true }).clicked() {
+        if item(ui, row(2), &Item { pic: Pic::Icon(Icon::Windows), colour: BLUE, words: "Windows volume mixer", tail: Tail::More, below: true }).clicked() {
             platform::open_page("ms-settings:apps-volume");
         }
     }

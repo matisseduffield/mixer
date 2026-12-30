@@ -77,6 +77,8 @@ pub struct Prefs {
     pub hidden: BTreeMap<String, (String, String)>,
     /// Whether all of Sonar's outputs are in the lists, and not just the one for people.
     pub every: bool,
+    /// Whether every program can be given an output of its own.
+    pub own: bool,
     /// Outputs and microphones that are kept out of the lists, by their id, and what their owner calls and draws them.
     pub away: BTreeSet<String>,
     pub called: BTreeMap<String, String>,
@@ -101,6 +103,7 @@ impl Default for Prefs {
             stays: crate::mix::STAYS,
             hidden: BTreeMap::new(),
             every: false,
+            own: false,
             away: BTreeSet::new(),
             called: BTreeMap::new(),
             drawn: BTreeMap::new(),
@@ -183,6 +186,9 @@ pub struct Kept {
     pub picked: [bool; 2],
     /// Where calls went while an output was chosen, if that was another one.
     pub calls: BTreeMap<String, String>,
+    /// Programs that were given an output here, by their key, and which one. Windows remembers that by itself: this is only to undo it once
+    /// it's switched off, for those that don't run then as soon as they do.
+    pub given: BTreeMap<String, String>,
     pub anchor: Option<(i32, i32)>,
     pub prefs: Prefs,
     /// Favourites that were plugged in elsewhere, from which id to which. The popup has a copy of `prefs` where that has to be done too.
@@ -272,6 +278,7 @@ impl Kept {
         self.prefs = std::mem::take(&mut self.prefs).after(&meanwhile.prefs);
         self.anchor = meanwhile.anchor.or(self.anchor);
         self.calls.extend(meanwhile.calls);
+        self.given.extend(meanwhile.given);
         for (side, half) in meanwhile.switch.into_iter().enumerate() {
             if let Some(half) = half.filter(|_| meanwhile.picked[side]) {
                 self.put_half(side, half);
@@ -290,8 +297,8 @@ impl Kept {
             from.and_then(|v| serde_json::from_value(v.clone()).ok())
         }
         // One by one, so that a side that can't be read doesn't take the other along.
-        let calls = all["calls"].as_object().into_iter().flatten().filter_map(|(at, to)| Some((at.clone(), to.as_str()?.to_owned()))).collect();
-        Self { switch: [0, 1].map(|side| read(all["switch"].get(side))), picked: read(all.get("picked")).unwrap_or_default(), calls, anchor: read(all.get("anchor")), prefs: Prefs::read(&all["prefs"]), moved: Vec::new(), unread: false }
+        let pairs = |what: &str| all[what].as_object().into_iter().flatten().filter_map(|(at, to)| Some((at.clone(), to.as_str()?.to_owned()))).collect();
+        Self { switch: [0, 1].map(|side| read(all["switch"].get(side))), picked: read(all.get("picked")).unwrap_or_default(), calls: pairs("calls"), given: pairs("given"), anchor: read(all.get("anchor")), prefs: Prefs::read(&all["prefs"]), moved: Vec::new(), unread: false }
     }
 
     /// Written beside the old one first, and all the way to the disk, so there's always a whole one, also after a power cut.

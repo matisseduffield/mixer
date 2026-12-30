@@ -41,8 +41,11 @@ impl Reader {
     }
 
     pub fn tell_rules(&self) {
-        let prefs = self.prefs();
-        self.ask(Ask::Rules(Rules { stays: prefs.stays, calls_along: prefs.calls_along, hidden: prefs.hidden.into_keys().collect() }));
+        let (prefs, given) = {
+            let kept = self.kept.lock().unwrap();
+            (kept.prefs.clone(), kept.given.clone())
+        };
+        self.ask(Ask::Rules(Rules { stays: prefs.stays, calls_along: prefs.calls_along, hidden: prefs.hidden.into_keys().collect(), own: prefs.own, given }));
     }
 
     pub fn prefs(&self) -> Prefs {
@@ -110,7 +113,7 @@ impl Reader {
 fn take(state: &Mutex<State>, kept: &Mutex<Kept>, shown: &Mutex<Option<(Kind, String)>>, last: &Mutex<Option<State>>, file: &Path, calls: &BTreeMap<String, String>) -> bool {
     let fresh = state.lock().unwrap().clone();
     let before = last.lock().unwrap().replace(fresh.clone());
-    let louder = before.as_ref().is_some_and(|before| only_louder(before, &fresh));
+    let louder = fresh.undone.is_empty() && before.as_ref().is_some_and(|before| only_louder(before, &fresh));
     // It's awake now anyway, so an icon that a bar lost doesn't stay away for long. Not while a slider moves, though.
     let plays = |state: &State| (state.outputs.clone(), state.current.clone(), state.apps.iter().map(|app| (app.key.clone(), app.playing)).collect::<Vec<_>>());
     if !louder && before.is_none_or(|before| plays(&before) != plays(&fresh)) {
@@ -119,7 +122,9 @@ fn take(state: &Mutex<State>, kept: &Mutex<Kept>, shown: &Mutex<Option<(Kind, St
     // A new version that's starting has the file to itself.
     if !louder && !platform::is_aside() {
         let mut kept = kept.lock().unwrap();
-        if kept.fill(&fresh) || kept.calls != *calls {
+        let given = kept.given.len();
+        kept.given.retain(|key, _| !fresh.undone.contains(key));
+        if kept.fill(&fresh) || kept.calls != *calls || kept.given.len() != given {
             kept.calls = calls.clone();
             let _ = kept.save(file);
         }
@@ -178,11 +183,11 @@ fn source(state: Arc<Mutex<State>>, calls: BTreeMap<String, String>, changed: im
         .split_whitespace()
         .map(|word| {
             let (name, volume) = word.split_once(':').unwrap_or((word, "100"));
-            App { key: format!("{name}.exe"), name: name[..1].to_uppercase() + &name[1..], path: String::new(), volume: volume.trim_end_matches('x').parse().unwrap_or(100), muted: volume.ends_with('x'), playing: true, elsewhere: None, peak: 0.0 }
+            App { key: format!("{name}.exe"), name: name[..1].to_uppercase() + &name[1..], path: String::new(), volume: volume.trim_end_matches('x').parse().unwrap_or(100), muted: volume.ends_with('x'), playing: true, elsewhere: None, peak: 0.0, own: None, late: false }
         })
         .collect();
     let (outputs, mics) = mixer::mix::made_up_devices();
-    *state.lock().unwrap() = State { outputs, current: Some("sonar".into()), mics, mic: Some("sonar mic".into()), apps, whole: Whole { volume: 70, muted: false }, talk: Whole { volume: 85, muted: false }, refused: std::env::var_os("MIXER_REFUSED").is_some(), every: false };
+    *state.lock().unwrap() = State { outputs, current: Some("sonar".into()), mics, mic: Some("sonar mic".into()), apps, whole: Whole { volume: 70, muted: false }, talk: Whole { volume: 85, muted: false }, refused: std::env::var_os("MIXER_REFUSED").is_some(), ..Default::default() };
     changed(&calls);
     let (ask, asked) = mpsc::channel();
     std::thread::spawn(move || {
@@ -208,6 +213,7 @@ fn source(state: Arc<Mutex<State>>, calls: BTreeMap<String, String>, changed: im
                 Ask::Watch(on) => watched = on,
                 Ask::Output(id) => state.lock().unwrap().current = Some(id),
                 Ask::Input(id) => state.lock().unwrap().mic = Some(id),
+                Ask::Own(key, to) => state.lock().unwrap().apps.iter_mut().filter(|app| app.key == key).for_each(|app| app.own = to.clone()),
                 Ask::TalkMute(on) => state.lock().unwrap().talk.muted = on,
                 _ => {}
             }
@@ -224,7 +230,7 @@ mod tests {
 
     #[test]
     fn only_loudness_counts_as_loudness() {
-        let app = App { key: "a.exe".into(), name: "A".into(), path: String::new(), volume: 50, muted: false, playing: true, elsewhere: None, peak: 0.0 };
+        let app = App { key: "a.exe".into(), name: "A".into(), path: String::new(), volume: 50, muted: false, playing: true, elsewhere: None, peak: 0.0, own: None, late: false };
         let before = State { apps: vec![app], ..Default::default() };
         let after = |how: fn(&mut State)| {
             let mut state = before.clone();

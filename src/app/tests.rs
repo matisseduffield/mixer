@@ -30,7 +30,7 @@ impl Screen {
     fn with(apps: &[(&str, u8)]) -> Self {
         let output = Output::new;
         let outputs = vec![output("a", "Studio Headphones", Kind::Headset), output("b", "Desk Speakers", Kind::Speakers), output("c", "A very long name for a television in the living room", Kind::Screen)];
-        let apps = apps.iter().map(|(name, volume)| Row { key: format!("{}.exe", name.to_lowercase()), name: name.to_string(), path: String::new(), volume: *volume, muted: false, playing: true, elsewhere: None, peak: 0.0 }).collect();
+        let apps = apps.iter().map(|(name, volume)| Row { key: format!("{}.exe", name.to_lowercase()), name: name.to_string(), path: String::new(), volume: *volume, muted: false, playing: true, elsewhere: None, peak: 0.0, own: None, late: false }).collect();
         let mics = vec![output("m", "Desk Microphone", Kind::Mic), output("n", "Studio Headphones", Kind::Mic)];
         Self::of(State { outputs, current: Some("a".into()), mics, mic: Some("m".into()), apps, whole: Whole { volume: 70, muted: false }, talk: Whole { volume: 85, muted: false }, ..Default::default() })
     }
@@ -116,6 +116,12 @@ impl Screen {
     pub fn click(&mut self, at: Pos2) {
         for pressed in [true, false] {
             self.frame(vec![E::PointerMoved(at), E::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+    }
+
+    pub fn right_click(&mut self, at: Pos2) {
+        for pressed in [true, false] {
+            self.frame(vec![E::PointerMoved(at), E::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Default::default() }]);
         }
     }
 
@@ -237,6 +243,155 @@ fn the_programs_stay_where_they_are_while_a_list_opens() {
         s.frame(Vec::new());
         assert_eq!(numbers(&s), before);
     }
+}
+
+/// Where a right-click on a row gives it its own output.
+fn owning() -> Screen {
+    let mut s = Screen::with(THREE);
+    s.app.prefs.own = true;
+    s.open(false);
+    s
+}
+
+const PLACES: f32 = 2.0 * AROUND + UNDER + 4.0 * OPTION;
+
+#[test]
+fn a_program_gets_its_own_output_from_the_list_under_its_row() {
+    let mut s = owning();
+    let closed = s.size();
+    s.right_click(at(1, 150.0));
+    s.wait(0.5);
+    assert_eq!(s.size() - closed, vec2(0.0, PLACES));
+    assert!(s.words().contains(&"Same as the rest") && s.words().contains(&"Desk Speakers"), "{:?}", s.words());
+    // It's right under the second row: the first of its own rows is what it is now.
+    let choice = |which: usize| at(1, 100.0) + vec2(0.0, ROW / 2.0 + AROUND + OPTION * (which as f32 + 0.5));
+    s.click(choice(2));
+    assert_eq!(s.asks(), [Ask::Own("spotify.exe".into(), Some("b".into()))]);
+    s.wait(0.5);
+    assert_eq!((s.size(), s.app.rows[1].own.as_deref(), s.app.rows[0].own.as_deref()), (closed, Some("b"), None));
+    // It's kept, so that it can be undone, and a rest is a rest.
+    assert_eq!(Kept::load(&s.app.reader.file).given, std::collections::BTreeMap::from([("spotify.exe".into(), "b".into())]));
+    assert!(s.delay > Duration::from_secs(1), "{:?}", s.delay);
+    // The one it has already only closes the list.
+    s.right_click(at(1, 150.0));
+    s.wait(0.5);
+    s.click(choice(2));
+    assert!(s.asks().is_empty());
+    s.wait(0.5);
+    s.right_click(at(1, 150.0));
+    s.wait(0.5);
+    s.click(choice(0));
+    assert_eq!(s.asks(), [Ask::Own("spotify.exe".into(), None)]);
+    assert!(Kept::load(&s.app.reader.file).given.is_empty());
+}
+
+#[test]
+fn only_one_list_is_open_and_nothing_below_it_moves() {
+    let mut s = owning();
+    // From the bottom, as that's what stands on the bar.
+    let low = |s: &Screen, volume: &str| s.texts.iter().find(|(t, _)| t == volume).map(|(_, r)| (s.was.y - r.center().y).round()).unwrap();
+    let before = low(&s, "80");
+    s.right_click(at(1, 150.0));
+    for _ in 0..30 {
+        s.frame(Vec::new());
+        assert_eq!(low(&s, "80"), before);
+    }
+    // The next one opens once this one has closed.
+    s.right_click(at(2, 150.0) + vec2(0.0, PLACES));
+    s.wait(1.0);
+    assert_eq!((s.app.shown_at.as_deref(), s.size()), (Some("steam.exe"), window_size(Page::Main, 3) + vec2(0.0, PLACES)));
+    s.click(top(false));
+    s.wait(1.0);
+    assert!(s.app.shown_at.is_none() && s.app.list == Some(false));
+    // Escape closes the list first, then the popup.
+    s.click(top(false));
+    s.wait(0.5);
+    s.right_click(at(0, 150.0));
+    s.wait(0.5);
+    s.key(Key::Escape, Default::default());
+    s.wait(0.5);
+    assert!(s.app.watching && s.app.shown_at.is_none() && s.size() == window_size(Page::Main, 3));
+}
+
+#[test]
+fn a_right_click_only_opens_the_list() {
+    let mut s = owning();
+    // On the logo, the slider and the number: nothing is muted or turned.
+    for x in [30.0, 100.0, 275.0] {
+        s.right_click(at(1, x));
+        s.wait(0.5);
+        assert!(s.app.shown_at.as_deref() == Some("spotify.exe") && s.asks().is_empty(), "at {x}");
+        // Right there again, now on the list, closes it.
+        s.right_click(at(1, x));
+        s.wait(0.5);
+        assert!(s.app.shown_at.is_none() && s.asks().is_empty(), "at {x}");
+    }
+    // With the keys, on what's focused.
+    s.key(Key::Tab, Default::default());
+    while !s.ctx.memory(|m| m.focused()).is_some_and(|at| at == Id::unique(("row", "discord.exe")).with("logo")) {
+        s.key(Key::Tab, Default::default());
+    }
+    for (key, modifiers) in [(Key::F10, egui::Modifiers::SHIFT), (Key::Menu, egui::Modifiers::NONE)] {
+        s.key(key, modifiers);
+        s.wait(0.5);
+        assert_eq!(s.app.shown_at.as_deref(), Some("discord.exe"));
+        s.key(key, modifiers);
+        s.wait(0.5);
+        assert!(s.app.shown_at.is_none() && s.asks().is_empty());
+    }
+}
+
+#[test]
+fn a_program_with_its_own_output_says_where_it_plays() {
+    let mut s = owning();
+    s.app.reader.state.lock().unwrap().apps[0].own = Some("b".into());
+    s.frame(vec![E::PointerMoved(at(0, 150.0))]);
+    s.wait(0.5);
+    assert!(s.words().contains(&"Discord · Desk Speakers"), "{:?}", s.words());
+}
+
+#[test]
+fn a_list_under_a_row_far_down_is_there_too() {
+    let many: Vec<(String, u8)> = (0..12).map(|i| (format!("App{i}"), 50)).collect();
+    let mut s = Screen::with(&many.iter().map(|(name, volume)| (name.as_str(), *volume)).collect::<Vec<_>>());
+    s.app.prefs.own = true;
+    s.open(false);
+    for _ in 0..12 {
+        s.frame(vec![E::PointerMoved(at(2, 30.0)), wheel(-1.0)]);
+    }
+    s.wait(0.5);
+    s.right_click(at(5, 150.0));
+    s.wait(0.5);
+    let sheet = Rect::from_min_size(Pos2::ZERO, s.size()).shrink(ROOM);
+    let last = s.texts.iter().filter(|(t, _)| t == "Monitor").map(|(_, r)| *r).next_back().unwrap();
+    assert!(sheet.contains_rect(last), "{last:?} in {sheet:?}");
+}
+
+#[test]
+fn a_program_that_has_not_moved_yet_says_what_to_do() {
+    let mut s = owning();
+    s.app.reader.state.lock().unwrap().apps[0].late = true;
+    s.frame(vec![E::PointerMoved(at(0, 150.0))]);
+    s.wait(0.5);
+    assert!(s.words().contains(&"Discord · restart to move"), "{:?}", s.words());
+}
+
+#[test]
+fn an_output_for_each_app_is_off_until_its_switched_on() {
+    let mut s = Screen::with(THREE);
+    s.open(false);
+    s.right_click(at(1, 150.0));
+    s.wait(0.5);
+    assert!(s.app.shown_at.is_none());
+    s.app.open_settings(&s.ctx.clone(), settings::Section::Apps);
+    s.wait(0.5);
+    s.click_on("An output for each app");
+    assert!(Kept::load(&s.app.reader.file).prefs.own);
+    // What was given here goes along, so that it can be undone.
+    s.app.reader.kept.lock().unwrap().given.insert("spotify.exe".into(), "b".into());
+    s.click_on("An output for each app");
+    let last = s.asked.try_iter().filter_map(|ask| if let Ask::Rules(rules) = ask { Some(rules) } else { None }).last().unwrap();
+    assert_eq!((last.own, last.given.len()), (false, 1));
 }
 
 #[test]
@@ -463,6 +618,37 @@ fn words_stay_inside_and_never_cross() {
         }
         let window = Rect::from_min_size(Pos2::ZERO, s.size());
         assert!(window.expand(1.0).contains_rect(s.ink), "{:?} is cut off by {window:?}", s.ink);
+    }
+}
+
+#[test]
+fn the_knob_passes_under_the_words() {
+    for (scale, names) in [1.0, 1.25, 1.5, 2.0].into_iter().flat_map(|scale| [(scale, false), (scale, true)]) {
+        let state = Screen::with(THREE).app.state();
+        let mut s = Screen::scaled(state, scale);
+        (s.app.prefs.own, s.app.prefs.names) = (true, names);
+        s.open(false);
+        for (volume, late) in (0..=100).step_by(20).flat_map(|volume| [(volume, false), (volume, true)]) {
+            for app in &mut s.app.reader.state.lock().unwrap().apps {
+                (app.name, app.volume, app.own, app.late) = ("Jumpy Spotify".into(), volume, Some("c".into()), late);
+            }
+            s.frame(vec![E::PointerMoved(at(0, 150.0))]);
+            s.wait(0.4);
+            let (mut words, mut knob) = (None, None);
+            for shape in &s.paper.shapes {
+                match &shape.shape {
+                    Shape::Text(t) if t.galley.text().starts_with("Jumpy") && words.is_none() => {
+                        words = Some(t.visual_bounding_rect());
+                        assert!(shape.clip_rect.top() <= t.visual_bounding_rect().top() + 0.3, "cut off at the top: {:?} in {:?}", t.visual_bounding_rect(), shape.clip_rect);
+                    }
+                    Shape::Circle(c) if c.fill == Color32::WHITE && knob.is_none() => knob = Some(Rect::from_center_size(c.center, Vec2::splat(2.0 * c.radius))),
+                    _ => {}
+                }
+            }
+            let (words, knob) = (words.unwrap(), knob.unwrap());
+            // Pointed at, the knob is as big as it gets without being held.
+            assert!(knob.top() - words.bottom() > -0.2, "{words:?} and {knob:?} at {volume}, {scale}, {names}");
+        }
     }
 }
 
@@ -752,10 +938,10 @@ fn a_row_stays_put_when_pointed_at() {
         s.frame(Vec::new());
         assert_eq!(numbers(&s), before);
     }
-    // The name is there, over the slider's knob and inside its own row.
+    // The name is there, over the slider's knob and at most a hair over its own row.
     let name = s.texts.iter().find(|(t, _)| t == "Spotify").expect("no name").1;
     let middle = at(1, 0.0).y;
-    assert!(name.min.y >= middle - ROW / 2.0 && name.max.y <= middle - KNOB + 1.0, "{name:?} {middle}");
+    assert!(name.min.y >= middle - ROW / 2.0 - 1.0 && name.max.y <= middle - KNOB - 0.5, "{name:?} {middle}");
 }
 
 fn settings(section: settings::Section) -> Screen {

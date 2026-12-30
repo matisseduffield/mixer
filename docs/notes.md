@@ -39,6 +39,10 @@ it only talks to this PC, and online only to look for new versions if that's swi
 - What SteelSeries Sonar plays into, and which microphone it takes, is asked from Sonar itself, on this PC only (`src/sonar.rs`): it has
   a small server for its own window. Nothing is ever changed there. If it doesn't answer, the lists say "Sonar" and no more. Choosing a
   real output goes around Sonar.
+- An output for a single program is what Windows' own volume mixer sets, by an equally unofficial way (`IOwnPolicy`). Windows remembers it
+  by the program's file, and needs a running process of it to change it. Many programs move at once, others only when they're started
+  again: those that still play where they were after two seconds are said to be late. `given` in what's kept is only there to undo it when
+  that's switched off. Sonar leaves programs with their own output alone.
 - A monitor whose sound is off in Windows is in the list, dimmed. Pressing it opens Windows' settings, as only those can turn it on.
 
 ## Where things are

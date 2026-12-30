@@ -125,7 +125,7 @@ fn made_up(apps: &[(&str, u8)]) -> State {
     let (outputs, mics) = mixer::mix::made_up_devices();
     let apps = apps
         .iter()
-        .map(|(name, volume)| Row { key: format!("{}.exe", name.to_lowercase()), name: name.to_string(), path: String::new(), volume: *volume, muted: false, playing: true, elsewhere: None, peak: 0.0 })
+        .map(|(name, volume)| Row { key: format!("{}.exe", name.to_lowercase()), name: name.to_string(), path: String::new(), volume: *volume, muted: false, playing: true, elsewhere: None, peak: 0.0, own: None, late: false })
         .collect();
     State { outputs, current: Some("sonar".into()), mics, mic: Some("sonar mic".into()), apps, whole: Whole { volume: 70, muted: false }, talk: Whole { volume: 85, muted: false }, ..Default::default() }
 }
@@ -161,6 +161,48 @@ fn pictures() {
     let mut screen = start(state, false);
     screen.point("Discord");
     save("6 muted and pointed at", &screen);
+
+    // Each with its own output.
+    let owns = |apps: &[(&str, u8)]| {
+        let mut state = made_up(apps);
+        state.apps[1].own = Some("socket".into());
+        let mut screen = start(state, false);
+        screen.app.prefs.own = true;
+        screen.open(false);
+        screen
+    };
+    let mut screen = owns(DESIGN);
+    save("o1 closed", &screen);
+    screen.right_click(super::tests::at(1, 31.0));
+    screen.wait(0.5);
+    screen.point("Spotify");
+    save("o2 open", &screen);
+    screen.key_escape();
+    screen.app.reader.state.lock().unwrap().apps[1].late = true;
+    screen.point("Spotify");
+    save("o3 late", &screen);
+    screen.app.prefs.whole = true;
+    screen.app.prefs.names = true;
+    screen.open(false);
+    screen.right_click(super::tests::at(1, 31.0));
+    screen.wait(0.5);
+    save("o4 names and all sound", &screen);
+
+    // The words are longest here, right over the knobs.
+    let mut screen = owns(&[("Discord", 60), ("Spotify", 42), ("Steam", 22), ("Chrome", 8)]);
+    let long = |screen: &Screen| {
+        let mut state = screen.app.reader.state.lock().unwrap();
+        state.apps[0].own = Some("headset".into());
+        state.apps[2].late = true;
+        (state.apps[3].own, state.apps[3].name) = (Some("socket".into()), "A long name for a game".into());
+    };
+    long(&screen);
+    screen.point("Spotify");
+    save("o5 over the knob", &screen);
+    screen.app.prefs.names = true;
+    screen.open(false);
+    screen.wait(0.5);
+    save("o6 names over the knobs", &screen);
 
     // The settings, page by page.
     const MORE: &[(&str, u8)] = &[("Discord", 64), ("Spotify", 28), ("Steam", 80), ("Chrome", 97), ("Zoom", 12), ("Slack", 40), ("Vlc", 5), ("Starfall", 50)];
@@ -203,6 +245,8 @@ fn pictures() {
     screen.click_on("Slack");
     screen.click_on("Zoom");
     save("s4 apps", &screen);
+    screen.click_on("An output for each app");
+    save("s4 apps, own output", &screen);
     let mut screen = start(made_up(&[]), true);
     screen.app.open_settings(&screen.ctx.clone(), Section::Apps);
     screen.wait(0.5);
@@ -289,6 +333,11 @@ impl Screen {
         let place = found.filter_map(|node| node.bounds()).next().unwrap_or_else(|| panic!("there's no {name}"));
         let at = pos2(((place.x0 + place.x1) / 2.0) as f32, ((place.y0 + place.y1) / 2.0) as f32);
         self.click(at);
+        self.wait(0.5);
+    }
+
+    fn key_escape(&mut self) {
+        self.frame(vec![E::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
         self.wait(0.5);
     }
 

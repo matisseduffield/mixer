@@ -26,6 +26,10 @@ struct Program {
 
 #[derive(Default)]
 struct World {
+    /// Which program has its own output, by its process.
+    own: BTreeMap<u32, String>,
+    /// Windows won't have that.
+    stubborn: bool,
     outputs: Vec<&'static str>,
     mics: Vec<&'static str>,
     /// The microphone for everything, for media and for calls.
@@ -384,6 +388,152 @@ impl IPolicyConfig_Impl for Policy_Impl {
             S_OK
         })
     }
+}
+
+#[implement(IOwnPolicy)]
+struct Owns;
+
+#[rustfmt::skip]
+impl IOwnPolicy_Impl for Owns_Impl {
+    unsafe fn a(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn b(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn c(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn d(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn e(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn f(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn g(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn h(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn i(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn j(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn k(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn l(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn m(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn n(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn o(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn p(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn q(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn r(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn s(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn t(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn u(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn v(&self) -> HRESULT { E_NOTIMPL }
+    unsafe fn set_own(&self, process: u32, flow: EDataFlow, role: ERole, output: *mut core::ffi::c_void) -> HRESULT {
+        assert_eq!(flow, eRender);
+        // It belongs to whoever called.
+        let name = core::mem::ManuallyDrop::new(unsafe { core::mem::transmute::<*mut core::ffi::c_void, HSTRING>(output) }).to_string();
+        world(|w| {
+            if w.stubborn {
+                return E_FAIL;
+            }
+            if role == eMultimedia {
+                if name.is_empty() { w.own.remove(&process) } else { w.own.insert(process, name) };
+            }
+            S_OK
+        })
+    }
+    unsafe fn get_own(&self, process: u32, _: EDataFlow, _: ERole, output: *mut *mut core::ffi::c_void) -> HRESULT {
+        let name = HSTRING::from(world(|w| w.own.get(&process).cloned()).unwrap_or_default());
+        unsafe { output.write(core::mem::transmute::<HSTRING, *mut core::ffi::c_void>(name)) };
+        S_OK
+    }
+}
+
+/// One that Windows knows a process of. There's none with such a number.
+fn runs(output: &'static str, name: &'static str, process: u32) -> Rc<RefCell<Program>> {
+    let program = plays(output, name);
+    program.borrow_mut().process = process;
+    program
+}
+
+const MUSIC: u32 = 4_000_000_001;
+const TALK: u32 = 4_000_000_005;
+
+/// With every program able to have its own output, and these given one here.
+fn owning(own: bool, given: &[(&str, &str)]) -> Ask {
+    Ask::Rules(Rules { own, given: given.iter().map(|(key, to)| (key.to_string(), to.to_string())).collect(), ..Default::default() })
+}
+
+fn owned(s: &Scene, key: &str) -> (Option<String>, bool) {
+    s.shown.lock().unwrap().apps.iter().find(|app| app.key == key).map(|app| (app.own.clone(), app.late)).unwrap()
+}
+
+#[test]
+fn a_program_goes_to_its_own_output_and_only_that_one() {
+    let (music, _talk) = (runs("gaming", "music.exe", MUSIC), runs("gaming", "talk.exe", TALK));
+    let mut s = scene();
+    s.desk.sound.own_policy = || Ok(Owns.into());
+    s.ask(owning(true, &[]));
+    assert_eq!(owned(&s, "music.exe"), (None, false));
+    s.ask(Ask::Own("music.exe".into(), Some("speakers".into())));
+    // Windows wants its longer name.
+    assert_eq!(world(|w| w.own.clone()), BTreeMap::from([(MUSIC, format!("{OWN_START}speakers{OWN_END}"))]));
+    assert!(!s.shown.lock().unwrap().refused);
+    assert_eq!((owned(&s, "music.exe"), owned(&s, "talk.exe")), ((Some("speakers".into()), false), (None, false)));
+    assert_eq!(world(|w| w.chosen.clone()), ["gaming", "gaming", "chat"]);
+    // It takes a moment, and only then is it said that it's still where it was.
+    assert!(s.desk.wake.is_some());
+    s.desk.sound.skipped += 3;
+    s.ask(Ask::Look);
+    assert_eq!(owned(&s, "music.exe"), (Some("speakers".into()), true));
+    // Started again it's there, as loud as it was.
+    music.borrow_mut().state = AudioSessionStateExpired;
+    let again = runs("speakers", "music.exe", MUSIC);
+    again.borrow_mut().volume = 1.0;
+    s.ask(Ask::Look);
+    assert_eq!((owned(&s, "music.exe"), again.borrow().volume), ((Some("speakers".into()), false), 0.5));
+    assert!(s.desk.sound.going.is_empty());
+    s.ask(Ask::Own("music.exe".into(), None));
+    assert!(world(|w| w.own.is_empty()) && owned(&s, "music.exe").0.is_none());
+}
+
+#[test]
+fn when_windows_gives_no_output_it_is_said_and_nothing_changes() {
+    runs("gaming", "music.exe", MUSIC);
+    let mut s = scene();
+    s.desk.sound.own_policy = || Ok(Owns.into());
+    s.ask(owning(true, &[]));
+    world(|w| w.stubborn = true);
+    s.ask(Ask::Own("music.exe".into(), Some("speakers".into())));
+    assert!(s.shown.lock().unwrap().refused);
+    assert_eq!(owned(&s, "music.exe"), (None, false));
+    // A Windows that doesn't have this at all.
+    (s.desk.sound.owns, s.desk.sound.own_policy) = (None, || Err(E_NOTIMPL.into()));
+    s.ask(Ask::Own("music.exe".into(), Some("speakers".into())));
+    assert!(s.shown.lock().unwrap().refused);
+}
+
+#[test]
+fn switched_off_programs_go_back_once_they_run() {
+    let long = |id: &str| format!("{OWN_START}{id}{OWN_END}");
+    let undone = Rc::new(RefCell::new(Vec::new()));
+    runs("speakers", "music.exe", MUSIC);
+    let mut s = scene();
+    let (shown, told) = (s.shown.clone(), undone.clone());
+    s.desk.changed = Box::new(move |_| told.borrow_mut().extend(shown.lock().unwrap().undone.clone()));
+    s.desk.sound.own_policy = || Ok(Owns.into());
+    // One that somebody has moved in Windows since stays there, and one that was never given anything here as well.
+    world(|w| w.own = BTreeMap::from([(MUSIC, long("speakers")), (TALK, long("headset")), (TALK + 4, long("speakers")), (TALK + 8, long("speakers"))]));
+    s.ask(owning(false, &[("music.exe", "speakers"), ("talk.exe", "speakers"), ("later.exe", "speakers")]));
+    assert_eq!(*undone.borrow(), ["music.exe"]);
+    runs("headset", "talk.exe", TALK);
+    runs("speakers", "other.exe", TALK + 4);
+    s.ask(Ask::Look);
+    assert_eq!(*undone.borrow(), ["music.exe", "talk.exe"]);
+    runs("speakers", "later.exe", TALK + 8);
+    s.ask(Ask::Look);
+    assert_eq!(undone.borrow()[2..], ["later.exe"]);
+    assert_eq!(world(|w| w.own.clone()), BTreeMap::from([(TALK, long("headset")), (TALK + 4, long("speakers"))]));
+    assert!(s.desk.sound.rules.given.is_empty());
+}
+
+#[test]
+fn switched_off_windows_is_not_even_asked() {
+    runs("gaming", "music.exe", MUSIC);
+    let mut s = scene();
+    s.desk.sound.own_policy = || panic!("nobody wants to know");
+    s.ask(Ask::Look);
+    s.ask(owning(false, &[("gone.exe", "speakers")]));
+    assert_eq!(owned(&s, "music.exe"), (None, false));
 }
 
 fn plays(output: &'static str, name: &'static str) -> Rc<RefCell<Program>> {
