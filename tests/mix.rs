@@ -504,3 +504,26 @@ fn what_was_chosen_is_kept_when_the_file_is_held_for_a_moment() {
     assert!(saved.is_ok() && Kept::load(&file).prefs.step == 5, "{saved:?}");
     std::fs::remove_file(file).unwrap();
 }
+
+#[test]
+fn a_damaged_file_is_not_written_over_before_a_copy_of_it_is_kept() {
+    let folder = std::env::temp_dir().join(format!("mixer-damaged-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let _ = std::fs::remove_dir_all(&folder);
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let (file, bad) = (folder.join("mixer.json"), folder.join("mixer.bad"));
+    std::fs::write(&file, "half of i").unwrap();
+    // Nothing can be written there now.
+    std::fs::create_dir(&bad).unwrap();
+    let mut kept = Kept::load(&file);
+    let _ = kept.save(&file);
+    assert_eq!(std::fs::read(&file).unwrap(), b"half of i");
+    assert!(kept.unread && !kept.read_late(&file));
+    // Once it can, it starts afresh as always.
+    std::fs::remove_dir(&bad).unwrap();
+    assert!(kept.read_late(&file));
+    kept.save(&file).unwrap();
+    assert_eq!((std::fs::read(&bad).unwrap(), Kept::load(&file).unread), (b"half of i".to_vec(), false));
+    std::fs::remove_dir_all(folder).unwrap();
+}

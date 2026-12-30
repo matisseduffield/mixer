@@ -17,7 +17,11 @@ use popup::{
 use renew::Stage;
 use std::{
     collections::HashMap,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -121,6 +125,11 @@ pub struct App {
     /// Started with Windows, and not opened since.
     waiting: bool,
     watching: bool,
+    /// When and where something was chosen from a list, and whether the button of the mouse is down there once more.
+    chose: Option<(f64, Vec2)>,
+    twice: bool,
+    /// Whether how loud things are is drawn anywhere now. The sound thread looks at it.
+    lively: Arc<AtomicBool>,
     /// The icon was pressed somewhere else than what's written down.
     elsewhere: bool,
     opened: Instant,
@@ -150,10 +159,9 @@ impl App {
         look::style(&cc.egui_ctx);
         let window = Window::of(cc);
         let waker = cc.egui_ctx.clone();
-        let reader = Reader::start(platform::data_folder().join("mixer.json"), move |louder| {
-            // Loudness changes all the time, and can wait for the next picture that's due.
-            if louder { waker.request_repaint_after(motion::BEAT) } else { waker.request_repaint() }
-        });
+        let lively = Arc::new(AtomicBool::new(true));
+        let shows = lively.clone();
+        let reader = Reader::start(platform::data_folder().join("mixer.json"), move |louder| wake(&waker, louder, &shows));
         platform::set_anchor(reader.kept.lock().unwrap().anchor);
         let (tell, events) = mpsc::channel();
         let waker = cc.egui_ctx.clone();
@@ -162,6 +170,7 @@ impl App {
             waker.request_repaint();
         });
         let mut app = Self::with(window, reader, events);
+        app.lively = lively;
         // The one with made-up sound isn't the one to replace.
         if !cfg!(feature = "pretend") {
             app.updates = notice::begin(&cc.egui_ctx, NAME, VERSION, &["mixer.json"]);
@@ -212,6 +221,9 @@ impl App {
             unseen: true,
             waiting: false,
             watching: false,
+            chose: None,
+            twice: false,
+            lively: Arc::new(AtomicBool::new(true)),
             elsewhere: false,
             opened: Instant::now(),
             had_focus: false,
@@ -234,6 +246,10 @@ impl App {
     }
 
     fn take_events(&mut self, ctx: &egui::Context) {
+        // Someone went elsewhere instead of pressing new keys. The old ones wouldn't do anything until the settings are closed.
+        if self.settings.as_ref().is_some_and(settings::Settings::listening) && ctx.input(|i| i.viewport().focused == Some(false)) {
+            self.listen(ctx, None);
+        }
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Opened { menu } => {
@@ -412,14 +428,13 @@ impl App {
         late
     }
 
-    /// Settings that couldn't be opened are tried again every minute.
+    /// Settings that couldn't be opened are tried again every minute, and so are those that couldn't be written.
     fn try_again(&mut self, ctx: &egui::Context) {
-        if !self.reader.unread() {
-            return;
-        }
-        if self.again <= Instant::now() && self.read_late() {
+        let waits = |reader: &Reader| reader.unread() || reader.unsaved();
+        if waits(&self.reader) && self.again <= Instant::now() && (self.read_late() || !self.reader.unread()) {
             self.reader.save();
-        } else {
+        }
+        if waits(&self.reader) {
             ctx.request_repaint_after(self.again.saturating_duration_since(Instant::now()));
         }
     }
@@ -535,6 +550,19 @@ impl App {
         scroll
     }
 
+    /// Whether it's the second click of a double one on a list that closed with the first. By then something else is there, or the popup
+    /// no longer reaches that far, and nobody means that.
+    fn second_click(&mut self, ctx: &egui::Context) -> bool {
+        let (pressed, over) = ctx.input(|i| (i.pointer.any_pressed(), !i.pointer.any_down()));
+        if pressed {
+            let now = pressed_at(ctx);
+            self.twice = self.chose.take().zip(now).is_some_and(|((then, there), (now, here))| now - then < 0.5 && (here - there).length() < 6.0);
+        }
+        let twice = self.twice;
+        self.twice &= !over;
+        twice
+    }
+
     /// Whether a row is more than one away from what's in view. The very next one has to be there for the keyboard to get to it, and
     /// that may be quicker than the list, so where the list is going counts as well.
     fn far(&self, which: usize, at: usize, each: f32, scroll: f32, list: Rect) -> bool {
@@ -628,6 +656,8 @@ impl App {
             let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at) && !(self.page == Page::Main && notice::on_badge(&self.updates, sheet, at)));
             (i.viewport().focused == Some(true), i.key_pressed(Key::Escape), beside)
         });
+        let again = self.second_click(&ctx);
+        let beside = beside && !again;
         // Clicking anywhere else closes it, on the shadow too.
         let left = !focused && self.had_focus && self.opened.elapsed() > SETTLES;
         if focused && !self.had_focus {
@@ -656,6 +686,11 @@ impl App {
             let sheet = sheet.translate(vec2(0.0, motion::near(ui.ctx(), 8.0 * (1.0 - open))));
             ui.multiply_opacity(open);
             look::sheet(ui.painter(), sheet);
+            if again {
+                // Nothing can be pressed, and it looks as it did.
+                ui.visuals_mut().disabled_alpha = 1.0;
+                ui.disable();
+            }
             match self.page {
                 Page::Main => {
                     self.buttons(ui, sheet, &state);
@@ -689,6 +724,7 @@ impl App {
             // It's another window from the next frame on.
             return;
         }
+        self.lively.store(self.page == Page::Main && self.prefs.loud, Relaxed);
         // Another page may have been asked for just now.
         let size = if escape || beside || left { whole } else { self.whole(&state) };
         let size = (size * ctx.pixels_per_point()).round();
@@ -769,7 +805,8 @@ impl App {
                 if self.far(1, at, OPTION, scroll, list) {
                     continue;
                 }
-                if choice(ui, rect, &one.id, &state.face(one), input, used == Some(&one.id), one.off) {
+                // Once it closes its rows move, and the second click of a double one would be on another.
+                if choice(ui, rect, &one.id, &state.face(one), input, used == Some(&one.id), one.off) && self.list == Some(input) {
                     chosen = Some((one.id.clone(), one.off));
                 }
                 self.reveal(ui.ctx(), 1, list, at, OPTION, &[Id::unique(("choice", one.id.as_str()))]);
@@ -784,6 +821,9 @@ impl App {
             let mut foot = parts::part(ui, seen);
             foot.painter().hline(seen.left() + 10.0..=seen.right() - 10.0, motion::near(ui.ctx(), list.bottom() + 2.0) + 0.5, egui::Stroke::new(1.0, white(18)));
             self.level(&mut foot, row, state, input, false, true, 1.0);
+        }
+        if chosen.is_some() {
+            self.chose = pressed_at(ui.ctx());
         }
         match chosen {
             // Only Windows can switch it on.
@@ -841,8 +881,12 @@ impl App {
         let list = Rect::from_min_size(first.min + vec2(0.0, self.over_all()), vec2(WIDTH, ROW * self.many() as f32 + self.under));
         // The wheel changes volumes, but over the logos it goes through the rows. Not over the list between them.
         let logos = list.with_max_x(list.left() + 50.0);
-        let scroll = self.roll(ui, 0, sheet, list, ROW * self.rows.len() as f32 + self.under, ROW, logos);
         let open_at = self.rows.iter().position(|row| self.shown_at.as_ref() == Some(&row.key));
+        let between = open_at.is_some_and(|open| {
+            let top = list.top() + ROW * (open + 1) as f32 - motion::follow(ui.ctx(), scrolled(0), self.scroll[0], motion::QUICK);
+            ui.rect_contains_pointer(list.with_min_y(top).with_max_y(top + self.under))
+        });
+        let scroll = self.roll(ui, 0, sheet, list, ROW * self.rows.len() as f32 + self.under, ROW, if between { Rect::NOTHING } else { logos });
         ui.scope(|ui| {
             ui.set_clip_rect(list.intersect(ui.clip_rect()));
             for (at, row) in self.rows.clone().into_iter().enumerate() {
@@ -910,7 +954,8 @@ impl App {
                         choice_of(ui, rect, &key, &face, false, app.own.is_none(), false, Some(parts::GREY))
                     }
                 };
-                if pressed {
+                // As with the list under the buttons.
+                if pressed && self.open_at.as_ref() == Some(&app.key) {
                     chosen = Some(id);
                 }
                 self.reveal(ui.ctx(), 1, list, at, OPTION, &[Id::unique(("choice", key.as_str()))]);
@@ -921,6 +966,7 @@ impl App {
             self.open_at = None;
         }
         if let Some(to) = chosen {
+            self.chose = pressed_at(ui.ctx());
             self.open_at = None;
             self.give(&app.key, to);
             if self.prefs.close_after {
@@ -1022,6 +1068,21 @@ impl eframe::App for App {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
     }
+}
+
+/// There's something new to draw, `louder` being that it's only how loud things are. That changes all the time: it can wait for the next
+/// picture that's due, and where it isn't drawn nobody needs one.
+fn wake(ctx: &egui::Context, louder: bool, lively: &AtomicBool) {
+    if !louder {
+        ctx.request_repaint();
+    } else if lively.load(Relaxed) {
+        ctx.request_repaint_after(motion::BEAT);
+    }
+}
+
+/// When and where the pointer is, from the corner of the window that stays where it is while that gets lower.
+fn pressed_at(ctx: &egui::Context) -> Option<(f64, Vec2)> {
+    ctx.input(|i| i.pointer.interact_pos().map(|at| (i.time, at - i.content_rect().max)))
 }
 
 /// How far a row has come while the popup opens: each starts a little after the one over it.
@@ -1174,11 +1235,10 @@ fn top_button(ui: &egui::Ui, rect: Rect, input: bool, face: Option<Face>, muted:
     let room = rect.right() - 22.0 - left;
     let y = motion::near(ctx, rect.center().y);
     let up = if face.under.is_empty() { 0.0 } else { 7.5 };
-    let ground = look::PANEL.blend(white(15)).blend(white(12).gamma_multiply(near)).blend(white(30).gamma_multiply(on));
     let line = |at: f32, high: f32| Rect::from_center_size(pos2(left + room / 2.0, y + at + rise), vec2(room, high));
-    passing(ui, passed(input, false), line(-up, 18.0), (&face.name, 13.5, TEXT.gamma_multiply(fresh)), ground, answer.hovered());
+    passing(ui, passed(input, false), line(-up, 18.0), (&face.name, 13.5, TEXT.gamma_multiply(fresh)), answer.hovered());
     if up > 0.0 {
-        passing(ui, passed(input, true), line(8.0, 15.0), (&face.under, 11.0, QUIET.gamma_multiply(fresh)), ground, answer.hovered());
+        passing(ui, passed(input, true), line(8.0, 15.0), (&face.under, 11.0, QUIET.gamma_multiply(fresh)), answer.hovered());
     }
     // It turns over when the list opens.
     let (tip, lift) = (pos2(rect.right() - 13.5, y), 2.0 * (1.0 - 2.0 * on));
@@ -1339,7 +1399,7 @@ fn line(ui: &egui::Ui, rect: Rect, row: &Line, face: Mark, feel: Feel) -> Option
     own_mark(ui, id, logo.right_bottom() - Vec2::splat(3.5), row, shine);
 
     let mut to = f32::from(row.volume);
-    let held = slider.is_pointer_button_down_on() && ctx.input(|i| i.pointer.button_down(PointerButton::Primary));
+    let held = ui.is_enabled() && slider.is_pointer_button_down_on() && ctx.input(|i| i.pointer.button_down(PointerButton::Primary));
     if held && let Some(at) = slider.interact_pointer_pos() {
         to = (at.x - first) / (last - first) * 100.0;
     }
@@ -1464,8 +1524,7 @@ const SOFT: f32 = 20.0;
 
 /// Words on one line: what they say, their size and colour. Those that are too long end softly, and go by once while someone points at
 /// them, until their end can be read.
-/// `ground` is what's behind it.
-fn passing(ui: &egui::Ui, id: Id, line: Rect, (words, size, ink): (&str, f32, Color32), ground: Color32, pointed: bool) {
+fn passing(ui: &egui::Ui, id: Id, line: Rect, (words, size, ink): (&str, f32, Color32), pointed: bool) {
     let (ctx, painter) = (ui.ctx(), ui.painter());
     let galley = painter.layout_no_wrap(words.to_owned(), medium(size), ink);
     let over = galley.size().x - line.width();
@@ -1502,22 +1561,25 @@ fn passing(ui: &egui::Ui, id: Id, line: Rect, (words, size, ink): (&str, f32, Co
         motion::follow(ctx, id, 0.0, motion::SMOOTH)
     };
     let painter = painter.with_clip_rect(line.intersect(painter.clip_rect()));
-    painter.galley(pos2(motion::near(ctx, line.left() - gone), top), galley, ink);
+    let left = motion::near(ctx, line.left() - gone);
     // As soft as there's still something behind that end.
-    for (edge, inwards, hidden) in [(line.left(), 1.0, gone), (line.right(), -1.0, over - gone)] {
-        let soft = SOFT.min(hidden);
-        if soft <= 0.0 {
-            continue;
+    let ends = [(line.left() - left, SOFT.min(gone)), (line.right() - left, SOFT.min(over - gone))];
+    painter.galley(pos2(left, top), softened(galley, ends), ink);
+}
+
+/// The letters themselves get fainter towards both ends, each at its place and that wide. Something drawn over them would be seen
+/// while the popup is still see-through.
+fn softened(mut galley: std::sync::Arc<egui::Galley>, [left, right]: [(f32, f32); 2]) -> std::sync::Arc<egui::Galley> {
+    use std::sync::Arc;
+    let seen = |x: f32, (end, soft): (f32, f32), inwards: f32| if soft > 0.0 { ((x - end) * inwards / soft).clamp(0.0, 1.0) } else { 1.0 };
+    for row in &mut Arc::make_mut(&mut galley).rows {
+        let from = row.pos.x;
+        for corner in &mut Arc::make_mut(&mut row.row).visuals.mesh.vertices {
+            let x = from + corner.pos.x;
+            corner.color = corner.color.gamma_multiply(seen(x, left, 1.0) * seen(x, right, -1.0));
         }
-        let mut veil = egui::Mesh::default();
-        for (x, colour) in [(edge, ground), (edge + soft * inwards, Color32::TRANSPARENT)] {
-            veil.colored_vertex(pos2(x, line.top()), colour);
-            veil.colored_vertex(pos2(x, line.bottom()), colour);
-        }
-        veil.add_triangle(0, 1, 2);
-        veil.add_triangle(1, 2, 3);
-        painter.add(veil);
     }
+    galley
 }
 
 /// On one line, with dots at the end if it's too long.

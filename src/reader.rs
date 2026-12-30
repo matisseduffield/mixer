@@ -80,10 +80,14 @@ impl Reader {
         self.kept.lock().unwrap().unread
     }
 
+    pub fn unsaved(&self) -> bool {
+        self.kept.lock().unwrap().unsaved
+    }
+
     /// After changing what's kept: it's written down, and the icon may have another drawing now.
     pub fn save(&self) {
         if !platform::is_aside() {
-            let _ = self.kept.lock().unwrap().save(&self.file);
+            self.kept.lock().unwrap().keep(&self.file);
         }
         self.follow();
     }
@@ -110,13 +114,14 @@ impl Reader {
 
 /// What the sound thread does when something changed: keeps what's worth keeping, and brings the icon up to date. True if it was
 /// only how loud things are, which is thirty times a second while something plays.
-fn take(state: &Mutex<State>, kept: &Mutex<Kept>, shown: &Mutex<Option<(Kind, String)>>, last: &Mutex<Option<State>>, file: &Path, calls: &BTreeMap<String, String>) -> bool {
+fn take(state: &Mutex<State>, kept: &Mutex<Kept>, shown: &Mutex<Option<(Kind, String)>>, last: &Mutex<Option<(State, BTreeMap<String, String>)>>, file: &Path, calls: &BTreeMap<String, String>) -> bool {
     let fresh = state.lock().unwrap().clone();
-    let before = last.lock().unwrap().replace(fresh.clone());
-    let louder = fresh.undone.is_empty() && before.as_ref().is_some_and(|before| only_louder(before, &fresh));
+    let before = last.lock().unwrap().replace((fresh.clone(), calls.clone()));
+    // The popup shows a switch before it's done, so where calls went may be all that's new after it.
+    let louder = fresh.undone.is_empty() && before.as_ref().is_some_and(|(before, said)| said == calls && only_louder(before, &fresh));
     // It's awake now anyway, so an icon that a bar lost doesn't stay away for long. Not while a slider moves, though.
     let plays = |state: &State| (state.outputs.clone(), state.current.clone(), state.apps.iter().map(|app| (app.key.clone(), app.playing)).collect::<Vec<_>>());
-    if !louder && before.is_none_or(|before| plays(&before) != plays(&fresh)) {
+    if !louder && before.is_none_or(|(before, _)| plays(&before) != plays(&fresh)) {
         platform::check_icon();
     }
     // A new version that's starting has the file to itself.
@@ -126,7 +131,7 @@ fn take(state: &Mutex<State>, kept: &Mutex<Kept>, shown: &Mutex<Option<(Kind, St
         kept.given.retain(|key, _| !fresh.undone.contains(key));
         if kept.fill(&fresh) || kept.calls != *calls || kept.given.len() != given {
             kept.calls = calls.clone();
-            let _ = kept.save(file);
+            kept.keep(file);
         }
     }
     // Always, as the popup may have changed the icon since: an output that Windows refuses twice looks the same here.
@@ -261,6 +266,22 @@ mod tests {
             hear();
             assert_eq!(*shown.lock().unwrap(), Some((Kind::Headset, "Headset · Phones".into())));
         }
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn where_calls_went_is_written_down_although_the_popup_showed_the_switch_first() {
+        let file = std::env::temp_dir().join(format!("mixer-calls-{}.json", std::process::id()));
+        let (state, kept, shown, last) = (Mutex::new(State::default()), Mutex::new(Kept::default()), Mutex::new(None), Mutex::new(None));
+        let hear = |calls: &BTreeMap<String, String>| take(&state, &kept, &shown, &last, &file, calls);
+        *state.lock().unwrap() = State { outputs: vec![Output::new("a", "Phones", Kind::Headset), Output::new("b", "Desk", Kind::Speakers)], current: Some("a".into()), ..Default::default() };
+        hear(&BTreeMap::new());
+        // The popup shows the other one at once, and before the sound thread gets to that it says how loud something is.
+        state.lock().unwrap().current = Some("b".into());
+        hear(&BTreeMap::new());
+        let calls = BTreeMap::from([("a".to_owned(), "chat".to_owned())]);
+        hear(&calls);
+        assert_eq!(Kept::load(&file).calls, calls);
         let _ = std::fs::remove_file(file);
     }
 }

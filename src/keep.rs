@@ -126,6 +126,8 @@ impl Prefs {
         read.rows = read.rows.clamp(1, 8);
         read.step = read.step.clamp(1, 20);
         read.sounds = read.sounds.min(2);
+        // Two hours is the most there is to choose. With far more, Windows' clock couldn't say when that's over.
+        read.stays = read.stays.min(24 * 60 * 60);
         read
     }
 
@@ -197,6 +199,9 @@ pub struct Kept {
     /// The file is there but couldn't be opened yet. Until it's read nothing is written over it.
     #[serde(skip)]
     pub unread: bool,
+    /// Something here isn't in the file, as that couldn't be replaced the last time.
+    #[serde(skip)]
+    pub unsaved: bool,
 }
 
 impl Kept {
@@ -256,10 +261,10 @@ impl Kept {
     }
 
     /// Whatever can't be read, such as something a later version wrote, is left out and the rest still counts. If that's all of it, the
-    /// file stays beside the new one, as `mixer.bad`. If it can't even be opened, it's `unread`.
+    /// file stays beside the new one, as `mixer.bad`. If it can't even be opened, or nothing can be put beside it, it's `unread`.
     pub fn load(path: &Path) -> Self {
         match patiently(&[10, 30, 60, 120, 250, 500, 1000], || std::fs::read(path)) {
-            Ok(bytes) => Self::from(bytes, path),
+            Ok(bytes) => Self::from(bytes, path).unwrap_or_else(|| Self { unread: true, ..Self::default() }),
             Err(why) => Self { unread: why.kind() != std::io::ErrorKind::NotFound, ..Self::default() },
         }
     }
@@ -270,7 +275,10 @@ impl Kept {
             return false;
         }
         let found = match std::fs::read(path) {
-            Ok(bytes) => Self::from(bytes, path),
+            Ok(bytes) => match Self::from(bytes, path) {
+                Some(found) => found,
+                None => return false,
+            },
             Err(why) if why.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(_) => return false,
         };
@@ -287,18 +295,23 @@ impl Kept {
         true
     }
 
-    fn from(bytes: Vec<u8>, path: &Path) -> Self {
+    /// `None` if it's damaged and couldn't be kept beside the new one: then it mustn't be written over yet.
+    fn from(bytes: Vec<u8>, path: &Path) -> Option<Self> {
         // Some editors put a mark in front.
         let Some(all) = serde_json::from_slice::<serde_json::Value>(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).ok().filter(serde_json::Value::is_object) else {
-            let _ = std::fs::write(path.with_extension("bad"), bytes);
-            return Self::default();
+            return std::fs::write(path.with_extension("bad"), bytes).is_ok().then(Self::default);
         };
         fn read<T: serde::de::DeserializeOwned>(from: Option<&serde_json::Value>) -> Option<T> {
             from.and_then(|v| serde_json::from_value(v.clone()).ok())
         }
         // One by one, so that a side that can't be read doesn't take the other along.
         let pairs = |what: &str| all[what].as_object().into_iter().flatten().filter_map(|(at, to)| Some((at.clone(), to.as_str()?.to_owned()))).collect();
-        Self { switch: [0, 1].map(|side| read(all["switch"].get(side))), picked: read(all.get("picked")).unwrap_or_default(), calls: pairs("calls"), given: pairs("given"), anchor: read(all.get("anchor")), prefs: Prefs::read(&all["prefs"]), moved: Vec::new(), unread: false }
+        Some(Self { switch: [0, 1].map(|side| read(all["switch"].get(side))), picked: read(all.get("picked")).unwrap_or_default(), calls: pairs("calls"), given: pairs("given"), anchor: read(all.get("anchor")), prefs: Prefs::read(&all["prefs"]), moved: Vec::new(), unread: false, unsaved: false })
+    }
+
+    /// Saves it, and remembers if that failed.
+    pub fn keep(&mut self, path: &Path) {
+        self.unsaved = self.save(path).is_err() && !self.unread;
     }
 
     /// Written beside the old one first, and all the way to the disk, so there's always a whole one, also after a power cut.

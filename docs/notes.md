@@ -30,6 +30,10 @@ it only talks to this PC, and online only to look for new versions if that's swi
   that was most of the memory Mixer took. What's drawn is still egui's, and the app still an `eframe::App`.
 - What's copied goes to Windows' own clipboard and comes from there (`popup/src/clip.rs`): eframe's part for that is switched off.
 - A right-click on the icon while the settings are open puts them away and opens the menu, as that's where Quit is.
+- Windows only says where the pointer is once it moves. If the popup comes up right under it, `told` in `popup/src/run.rs` asks before the
+  first press or turn of the wheel.
+- The second click of a double one on a list does nothing (`second_click` in `app.rs`): the list has closed by then.
+- What couldn't be saved is tried again every minute, and so is a file that couldn't be read (`try_again` in `app.rs`).
 - Where the icon was pressed is only written down once the popup closes (`keep_place` in `app.rs`), as the popup would wait for it.
 
 ## Good to know

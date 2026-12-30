@@ -449,6 +449,8 @@ struct Sound {
     places: HashMap<String, Place>,
     /// By Windows' own name for each. In order, so that of two that are alike it's always the same one that speaks for a program.
     sessions: BTreeMap<String, Session>,
+    /// When each program made sound the last time, by its file. Windows may give it a new session at any time, which knows nothing of that.
+    heard: HashMap<String, u64>,
     names: HashMap<String, String>,
     /// Which files are copies of Mixer, by the names that sessions have for them. Each is only read once.
     mixers: HashMap<String, bool>,
@@ -507,7 +509,7 @@ impl Sound {
     }
 
     fn on(devices: IMMDeviceEnumerator, ear: mpsc::Sender<Ask>, calls: BTreeMap<String, String>, policy: fn() -> Result<IPolicyConfig>) -> Self {
-        Self { devices, known: None, ear, places: HashMap::new(), sessions: BTreeMap::new(), names: HashMap::new(), mixers: HashMap::new(), hushed: HashMap::new(), talk: None, calls_talk: None, rules: Rules::default(), calls, begun: Instant::now(), #[cfg(test)] skipped: 0, refused: false, trouble: false, policy, own_policy: || Err(E_NOTIMPL.into()), owns: None, going: HashMap::new(), routes: Routes::new(), before: Vec::new(), ask_sonar: |_, _| (), sonar_later: 0 }
+        Self { devices, known: None, ear, places: HashMap::new(), sessions: BTreeMap::new(), heard: HashMap::new(), names: HashMap::new(), mixers: HashMap::new(), hushed: HashMap::new(), talk: None, calls_talk: None, rules: Rules::default(), calls, begun: Instant::now(), #[cfg(test)] skipped: 0, refused: false, trouble: false, policy, own_policy: || Err(E_NOTIMPL.into()), owns: None, going: HashMap::new(), routes: Routes::new(), before: Vec::new(), ask_sonar: |_, _| (), sonar_later: 0 }
     }
 
     /// In seconds since the start.
@@ -533,6 +535,13 @@ impl Sound {
 
     /// Goes over the programs only, as long as all devices are still there and answer.
     fn look_at_programs(&mut self) -> State {
+        let now = self.now();
+        for Session { stream, .. } in self.sessions.values() {
+            if let Some(at) = if stream.playing { Some(now) } else { stream.heard } {
+                let last = self.heard.entry(stream.path.clone()).or_default();
+                *last = at.max(*last);
+            }
+        }
         let answers = |talk: &Option<Talk>| talk.as_ref().is_none_or(|talk| level(&talk.whole).is_some());
         let sessions = |place: &Place| unsafe { place.whole.GetMute().and_then(|_| place.manager.GetSessionEnumerator()).ok() };
         let found = self.known.as_ref().filter(|_| !self.trouble && answers(&self.talk) && answers(&self.calls_talk)).and_then(|known| {
@@ -540,7 +549,6 @@ impl Sound {
             on.map(|o| Some((o.id.clone(), Some(sessions(self.places.get(&o.id)?)?)))).collect::<Option<Vec<_>>>()
         });
         let Some(found) = found else { return self.look() };
-        let now = self.now();
         self.listen_to_programs(&found, now);
         self.state(now)
     }
@@ -634,7 +642,9 @@ impl Sound {
             }
             // A program that stopped and began again between two looks has a new one by the same name, and the old one does nothing.
             let dead = |old: &Session| old.control.GetState().map_or(true, |state| state == AudioSessionStateExpired);
-            let heard = if self.sessions.get(&name).is_some_and(dead) { self.sessions.remove(&name).and_then(|old| old.stream.heard) } else { None };
+            if self.sessions.get(&name).is_some_and(dead) {
+                self.sessions.remove(&name);
+            }
             if !self.sessions.contains_key(&name) {
                 let (volume, meter): (ISimpleAudioVolume, _) = (control.cast()?, control.cast()?);
                 let ear: IAudioSessionEvents = Ear(self.ear.clone()).into();
@@ -647,6 +657,8 @@ impl Sound {
                     let _ = volume.SetMasterVolume(going.volume, &OURS);
                 }
                 let process = control.GetProcessId().unwrap_or(0);
+                // Only for one that takes the place of others. Beside those, the one that was heard goes on speaking for the program.
+                let heard = if self.sessions.values().any(|s| s.stream.path == path && !dead(s)) { None } else { self.heard.get(&path).copied() };
                 let stream = Stream { path, output: output.to_owned(), volume: 1.0, muted: volume.GetMute().is_ok_and(BOOL::as_bool), playing: false, heard };
                 self.sessions.insert(name.clone(), Session { stream, process, control, volume, meter, ear });
             }
@@ -777,7 +789,8 @@ impl Sound {
         if given == 0 || self.own_of(key).ok().as_ref().map(Option::as_deref) != Some(to) {
             return false;
         }
-        let volume = self.sessions_of(key).first().map_or(1.0, |s| s.stream.volume);
+        // Asked, as nobody looks after a volume that was only just changed here.
+        let volume = self.sessions_of(key).first().map_or(1.0, |s| unsafe { s.volume.GetMasterVolume() }.unwrap_or(s.stream.volume));
         let own = to.is_some();
         let to = to.map(str::to_owned).or_else(|| self.default(eMultimedia));
         let its = || self.sessions.iter().filter(|(_, s)| mix::key(&s.stream.path) == key);
@@ -1111,7 +1124,9 @@ impl<F: Fn(&BTreeMap<String, String>)> Desk<F> {
         if self.watched {
             self.sound.peaks(&mut fresh);
         }
-        self.tries = if self.sound.trouble { self.tries + 1 } else { 0 };
+        // Only looks for that reason count. Windows may say a lot while its sound starts, and that would use them up within a second.
+        let due = self.tries == 0 || self.wake.is_none_or(|at| at <= Instant::now());
+        self.tries = if self.sound.trouble { self.tries + u32::from(due) } else { 0 };
         let again = if self.sound.trouble { pause(self.tries - 1) } else { None };
         let streams: Vec<Stream> = self.sound.sessions.values().map(|session| session.stream.clone()).collect();
         let goes = mix::until_one_goes(&streams, self.sound.now(), self.sound.rules.stays).into_iter().chain(self.sound.until_late(self.sound.now())).min().map(Duration::from_secs);

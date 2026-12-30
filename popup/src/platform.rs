@@ -442,8 +442,9 @@ impl Window {
         // Before it's shown: the app's thread may draw right away, and if that was all there was to draw, it says the size only once.
         *COMING.lock().unwrap() = Some(Coming { asked: unsafe { GetTickCount64() }, sized: None });
         unsafe { ShowWindow(self.hwnd(), SW_SHOW) };
-        self.place(None);
+        // At once, so that nothing typed goes elsewhere: the next one waits for the app's thread, which may be busy with its first picture.
         self.front();
+        self.place(None);
         if !later(UNCLOAK, 90) {
             self.cloak(false);
         }

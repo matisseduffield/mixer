@@ -201,6 +201,71 @@ fn an_output_is_chosen_from_the_list_under_its_button() {
     assert!(s.asks().is_empty() && s.size() == closed);
 }
 
+/// The rows move while the list closes, so the second click of a double one comes down on another.
+#[test]
+fn a_list_that_is_closing_takes_no_more_clicks() {
+    let mut s = Screen::with(THREE);
+    s.open(false);
+    s.click(top(false));
+    s.wait(0.5);
+    let high = s.size().y;
+    s.click(choice_at(2));
+    s.wait(0.05);
+    // At the same place on the screen: the window gets lower from its top.
+    s.click(choice_at(2) - vec2(0.0, high - s.size().y));
+    assert_eq!(s.asks(), [Ask::Output("c".into())]);
+    // The same goes for the list under a program.
+    let mut s = owning();
+    s.right_click(at(1, 150.0));
+    s.wait(0.5);
+    let (high, last) = (s.size().y, at(1, 100.0) + vec2(0.0, ROW / 2.0 + AROUND + OPTION * 3.5));
+    s.click(last);
+    s.wait(0.05);
+    s.click(last - vec2(0.0, high - s.size().y));
+    assert_eq!(s.asks(), [Ask::Own("spotify.exe".into(), Some("c".into()))]);
+}
+
+/// Many click twice on whatever they choose. The buttons, the sliders or nothing at all can be there by then.
+#[test]
+fn a_double_click_on_a_list_chooses_and_does_nothing_else() {
+    for wait in [0.05, 0.12, 0.2, 0.3] {
+        for (which, x) in [(0, 0.0), (1, 0.0), (2, 0.0), (2, -90.0)] {
+            let mut s = Screen::with(THREE);
+            s.open(false);
+            s.click(top(false));
+            s.wait(0.5);
+            s.asks();
+            let (high, place) = (s.size().y, choice_at(which) + vec2(x, 0.0));
+            s.click(place);
+            s.wait(wait);
+            let twice = place - vec2(0.0, high - s.size().y);
+            s.click(twice);
+            s.wait(0.5);
+            assert!(s.app.watching && s.app.list.is_none(), "it stays, without the list: {which} after {wait}");
+            let asks = s.asks();
+            assert!(asks.iter().all(|ask| *ask == Ask::Output(["a", "b", "c"][which].into())), "{asks:?}");
+            // The next click counts, also right there.
+            s.click(top(true));
+            s.wait(0.5);
+            assert_eq!(s.app.list, Some(true));
+        }
+        // The list under a program. Its sliders come to where that was.
+        for row in 0..4 {
+            let mut s = owning();
+            s.right_click(at(1, 150.0));
+            s.wait(0.5);
+            s.asks();
+            let (high, place) = (s.size().y, at(1, 150.0) + vec2(0.0, ROW / 2.0 + AROUND + OPTION * (row as f32 + 0.5)));
+            s.click(place);
+            s.wait(wait);
+            s.click(place - vec2(0.0, high - s.size().y));
+            s.wait(0.5);
+            let asks = s.asks();
+            assert!(s.app.watching && s.app.open_at.is_none() && asks.iter().all(|ask| matches!(ask, Ask::Own(..))), "{row} after {wait}: {asks:?}");
+        }
+    }
+}
+
 #[test]
 fn a_microphone_is_chosen_the_same_way_and_changes_no_output() {
     let mut s = Screen::with(THREE);
@@ -368,6 +433,25 @@ fn a_list_under_a_row_far_down_is_there_too() {
 }
 
 #[test]
+fn the_wheel_over_the_list_under_a_row_leaves_the_programs_alone() {
+    let many: Vec<(String, u8)> = (0..12).map(|i| (format!("App{i}"), 50)).collect();
+    let mut s = Screen::with(&many.iter().map(|(name, volume)| (name.as_str(), *volume)).collect::<Vec<_>>());
+    s.app.prefs.own = true;
+    s.open(false);
+    s.right_click(at(1, 150.0));
+    s.wait(0.5);
+    // On the drawing of one of its rows, right under the logos.
+    s.frame(vec![E::PointerMoved(at(1, 30.0) + vec2(0.0, ROW / 2.0 + AROUND + OPTION * 1.5)), wheel(-1.0)]);
+    assert_eq!(s.app.scroll[0], 0.0);
+    // Over the logos it goes through them as ever, above that list and below it.
+    s.frame(vec![E::PointerMoved(at(0, 30.0)), wheel(-1.0)]);
+    assert_eq!(s.app.scroll[0], ROW);
+    s.wait(0.5);
+    s.frame(vec![E::PointerMoved(at(2, 30.0) + vec2(0.0, PLACES)), wheel(-1.0)]);
+    assert_eq!(s.app.scroll[0], 2.0 * ROW);
+}
+
+#[test]
 fn a_program_that_has_not_moved_yet_says_what_to_do() {
     let mut s = owning();
     s.app.reader.state.lock().unwrap().apps[0].late = true;
@@ -503,6 +587,50 @@ fn the_menu_can_be_opened_while_the_settings_are() {
     assert_eq!(s.size(), menu);
     s.click_on("Settings");
     assert!(s.app.settings.is_some());
+}
+
+/// As quick as anyone can be: from the moment it's in view.
+#[test]
+fn the_menu_answers_at_once() {
+    for early in 0..20 {
+        let mut s = Screen::with(THREE);
+        s.open(true);
+        let row = s.texts.iter().find(|(words, _)| words == "Settings").unwrap().1.center();
+        s.app.close();
+        s.wait(0.2);
+        s.tell.send(Event::Opened { menu: true }).unwrap();
+        s.wait(0.1);
+        s.tell.send(Event::Shown).unwrap();
+        for _ in 0..early {
+            s.frame(Vec::new());
+        }
+        s.click(row);
+        assert!(s.app.settings.is_some(), "after {early} frames");
+    }
+}
+
+/// Something half see-through, drawn over the end of a long name, would be a dark square there until the popup has come up.
+#[test]
+fn a_long_name_ends_softly_while_the_popup_comes_up() {
+    let mut s = Screen::with(THREE);
+    s.app.reader.state.lock().unwrap().current = Some("c".into());
+    s.tell.send(Event::Opened { menu: false }).unwrap();
+    s.wait(0.1);
+    s.tell.send(Event::Shown).unwrap();
+    let mut seen = 0;
+    for _ in 0..40 {
+        s.frame(Vec::new());
+        let Some(end) = s.texts.iter().find(|(words, _)| words.starts_with("A very long")).map(|(_, end)| *end) else { continue };
+        seen += 1;
+        let paper = s.paper.draw(&s.ctx, s.size(), 1.0, Color32::WHITE);
+        // From the soft end of the name to the arrow beside it there's nothing but the button.
+        for y in end.top() as u32 + 1..end.bottom() as u32 - 1 {
+            let dot = |x: f32| paper.get_pixel(x as u32, y).0.map(i32::from);
+            let (ends, beside) = (dot(end.right() - 1.0), dot(end.right() + 2.0));
+            assert!(ends.iter().zip(beside).all(|(a, b)| b - a <= 3), "{ends:?} beside {beside:?} at {y}");
+        }
+    }
+    assert!(seen > 30);
 }
 
 #[test]
@@ -906,6 +1034,26 @@ fn loudness_does_not_ask_for_every_picture_the_screen_can_show() {
 }
 
 #[test]
+fn loudness_that_is_not_shown_asks_for_no_picture() {
+    let mut s = Screen::with(THREE);
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let to = asked.clone();
+    s.ctx.set_request_repaint_callback(move |ask| to.lock().unwrap().push(ask.delay));
+    // What the sound thread does, thirty times a second while something plays.
+    let louder = |s: &mut Screen, loud: bool, menu: bool| {
+        s.app.prefs.loud = loud;
+        s.open(menu);
+        asked.lock().unwrap().clear();
+        wake(&s.ctx, true, &s.app.lively);
+        let often = std::mem::take(&mut *asked.lock().unwrap()).len();
+        wake(&s.ctx, false, &s.app.lively);
+        assert!(!asked.lock().unwrap().is_empty(), "anything else is always drawn");
+        often
+    };
+    assert_eq!([louder(&mut s, true, false), louder(&mut s, false, false), louder(&mut s, true, true), louder(&mut s, true, false)], [1, 0, 0, 1]);
+}
+
+#[test]
 fn focus_lost_right_after_opening_is_looked_at_again() {
     let mut s = Screen::with(THREE);
     s.open(false);
@@ -1155,6 +1303,36 @@ fn a_shortcut_is_pressed_to_be_set() {
     s.frame(Vec::new());
     assert_eq!(s.asks(), [Ask::TalkMute(true)]);
     assert_eq!(s.app.reader.on_the_bar(), Some((Kind::Mic, "Microphone muted".into())));
+}
+
+/// With Shift or AltGr held, a digit's key is known by the sign that's on it as well: "!" on an American keyboard, "{" on a German one.
+#[test]
+fn a_shortcut_can_be_a_digit_whatever_else_is_on_that_key() {
+    let mut s = settings(settings::Section::General);
+    let (shift, alt) = (egui::Modifiers { ctrl: true, shift: true, ..Default::default() }, egui::Modifiers { ctrl: true, alt: true, ..Default::default() });
+    for (sign, digit, modifiers, says) in [(Key::Exclamationmark, Key::Num1, shift, "Ctrl + Shift + 1"), (Key::OpenCurlyBracket, Key::Num7, alt, "Ctrl + Alt + 7")] {
+        s.click_on("Mute microphone");
+        s.frame(vec![E::Key { key: sign, physical_key: Some(digit), pressed: true, repeat: false, modifiers }]);
+        s.wait(0.1);
+        assert!(s.words().contains(&says), "{:?}", s.words());
+    }
+    // On the keys to the right, without their numbers, it's something else.
+    s.click_on("Mute microphone");
+    s.frame(vec![E::Key { key: Key::End, physical_key: Some(Key::Num1), pressed: true, repeat: false, modifiers: shift }]);
+    s.wait(0.1);
+    assert!(s.words().contains(&"Press the keys") && s.app.prefs.keys[2] == Some((3, 0x37)), "{:?}", s.words());
+}
+
+#[test]
+fn shortcuts_work_again_once_someone_goes_elsewhere_instead_of_pressing_new_ones() {
+    let mut s = settings(settings::Section::General);
+    s.click_on("Swap output");
+    s.wait(0.5);
+    assert!(s.app.settings.as_ref().unwrap().listening(), "it waits as long as the window is in front");
+    s.focused = false;
+    s.frame(vec![E::WindowFocused(false)]);
+    s.wait(0.1);
+    assert!(!s.app.settings.as_ref().unwrap().listening() && s.words().contains(&"Off"), "{:?}", s.words());
 }
 
 #[test]
@@ -1486,4 +1664,28 @@ fn looking_for_versions_is_off_until_its_switched_on() {
     s.click_on("Reset settings");
     s.click_on("Reset settings");
     assert!(!s.app.updates.on());
+}
+
+#[test]
+fn what_could_not_be_written_down_is_written_a_minute_later() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut s = Screen::with(THREE);
+    let file = s.app.reader.file.clone();
+    s.app.save();
+    // A backup has it for longer than the popup waits: it can be read, but not replaced.
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+    s.app.prefs.step = 5;
+    s.app.keep_prefs();
+    drop(held);
+    let step = || Kept::load(&file).prefs.step;
+    s.app.try_again(&s.ctx.clone());
+    assert_eq!(step(), 2, "not that soon");
+    s.app.again = Instant::now();
+    s.app.try_again(&s.ctx.clone());
+    assert_eq!(step(), 5);
+    // And then it's done.
+    std::fs::remove_file(&file).unwrap();
+    s.app.again = Instant::now();
+    s.app.try_again(&s.ctx.clone());
+    assert!(!file.exists());
 }

@@ -749,10 +749,13 @@ fn it_goes_on_after_windows_sound_was_started_again() {
     s.ask(Ask::Look);
     // Nothing would say when it's back, so it's tried again, but not for ever.
     assert!(s.shown.lock().unwrap().apps.is_empty() && s.desk.wake.is_some());
-    for _ in 0..10 {
-        s.desk.look();
+    let mut tried = 0;
+    while s.desk.wake.is_some() {
+        s.desk.wake = Some(Instant::now());
+        s.desk.turn();
+        tried += 1;
     }
-    assert_eq!(s.desk.wake, None);
+    assert_eq!(tried, 8);
     world(|w| (w.off, w.age) = (false, 1));
     s.ask(Ask::Look);
     assert_eq!((s.volume(), s.shown.lock().unwrap().whole.volume, s.desk.tries), (50, 70, 0));
@@ -1291,4 +1294,83 @@ fn a_mute_right_after_another_microphone_is_for_that_one() {
     s.ask.send(Ask::Input("boom".into())).unwrap();
     s.ask(Ask::TalkMute(true));
     assert_eq!(world(|w| w.silent.iter().cloned().collect::<Vec<_>>()), ["boom"]);
+}
+
+#[test]
+fn a_program_turned_down_just_before_it_gets_its_own_output_is_that_soft_there() {
+    let music = runs("gaming", "music.exe", MUSIC);
+    let mut s = scene();
+    s.desk.sound.own_policy = || Ok(Owns.into());
+    s.ask(owning(true, &[]));
+    s.ask(Ask::Watch(true));
+    s.ask(Ask::Volume("music.exe".into(), 10));
+    s.ask(Ask::Own("music.exe".into(), Some("speakers".into())));
+    // It moves, and Windows has it at full volume there.
+    music.borrow_mut().state = AudioSessionStateInactive;
+    let moved = runs("speakers", "music.exe", MUSIC);
+    moved.borrow_mut().volume = 1.0;
+    s.ask(Ask::Programs);
+    assert_eq!(mix::percent(moved.borrow().volume), 10);
+}
+
+#[test]
+fn a_program_that_played_a_moment_ago_stays_when_windows_makes_it_a_new_session() {
+    let (music, _game) = (plays("gaming", "music.exe"), plays("gaming", "game.exe"));
+    let mut s = scene();
+    // It plays for an hour and is paused. A minute later another output is chosen, and it goes there without playing on yet.
+    s.desk.sound.skipped += 3600;
+    music.borrow_mut().state = AudioSessionStateInactive;
+    s.ask(Ask::Programs);
+    s.desk.sound.skipped += 60;
+    music.borrow_mut().state = AudioSessionStateExpired;
+    let moved = plays("speakers", "music.exe");
+    moved.borrow_mut().state = AudioSessionStateInactive;
+    s.ask(Ask::Programs);
+    assert_eq!(s.names(), ["game.exe", "music.exe"]);
+    // The half hour goes on from when it was paused.
+    s.desk.sound.skipped += 30 * 60 - 30;
+    s.ask(Ask::Programs);
+    assert_eq!(s.names(), ["game.exe"]);
+}
+
+#[test]
+fn a_program_whose_session_was_made_anew_while_it_played_was_heard_just_now() {
+    let (music, _game) = (plays("gaming", "music.exe"), plays("gaming", "game.exe"));
+    let mut s = scene();
+    s.desk.sound.skipped += 3600;
+    music.borrow_mut().state = AudioSessionStateExpired;
+    // By the same name, on the same output.
+    plays("gaming", "music.exe").borrow_mut().state = AudioSessionStateInactive;
+    s.ask(Ask::Programs);
+    assert_eq!(s.names(), ["game.exe", "music.exe"]);
+}
+
+#[test]
+fn any_number_for_how_long_programs_stay_is_survived() {
+    let quiet = plays("gaming", "game.exe");
+    let mut s = scene();
+    quiet.borrow_mut().state = AudioSessionStateInactive;
+    let file = folder("stays").join("mixer.json");
+    for stays in [u64::MAX, u64::MAX / 2, 1_000_000_000_000_000_000] {
+        std::fs::write(&file, format!("{{\"prefs\": {{\"stays\": {stays}}}}}")).unwrap();
+        s.ask(Ask::Rules(Rules { stays: crate::keep::Kept::load(&file).prefs.stays, ..Default::default() }));
+        assert!(s.desk.wake.is_some());
+    }
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_busy_start_does_not_use_up_the_tries() {
+    let mut s = scene();
+    world(|w| w.off = true);
+    // Windows' sound isn't there for a few seconds, and says so many times over.
+    for _ in 0..12 {
+        s.ask(Ask::Look);
+    }
+    let wait = s.desk.wake.expect("it goes on trying").duration_since(Instant::now());
+    assert!(wait <= Duration::from_secs(1), "{wait:?}");
+    world(|w| (w.off, w.age) = (false, 1));
+    s.desk.wake = Some(Instant::now());
+    s.desk.turn();
+    assert_eq!((s.shown.lock().unwrap().whole.volume, s.desk.wake), (70, None));
 }

@@ -56,6 +56,8 @@ fn get(address: &str, path: &str) -> Option<String> {
     unsafe {
         let session = some(WinHttpOpen(PCWSTR::null(), WINHTTP_ACCESS_TYPE_NO_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
         WinHttpSetTimeouts(session.0, 1000, 1000, 1000, 1000).ok()?;
+        // Once Sonar has closed, another program may have its port, and could send this on to anywhere.
+        WinHttpSetOption(Some(session.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes())).ok()?;
         let line = some(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), port, 0))?;
         let request = some(WinHttpOpenRequest(line.0, PCWSTR(verb.as_ptr()), PCWSTR(path.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), if safe { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) }))?;
         if safe {
@@ -77,5 +79,35 @@ fn get(address: &str, path: &str) -> Option<String> {
                 return None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    #[test]
+    fn nobody_can_send_it_somewhere_else() {
+        let (here, elsewhere) = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap()).into();
+        let (at, to) = (here.local_addr().unwrap().port(), elsewhere.local_addr().unwrap().port());
+        // Another program has Sonar's port by now, and says to ask at another address.
+        std::thread::spawn(move || {
+            let (mut line, _) = here.accept().unwrap();
+            let _ = line.read(&mut [0; 4096]);
+            let _ = write!(line, "HTTP/1.1 302 Found\r\nLocation: http://localhost:{to}/away\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        let (tell, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut line, _) = elsewhere.accept().unwrap();
+            let _ = tell.send(());
+            let _ = write!(line, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno");
+        });
+        let said = get(&format!("http://127.0.0.1:{at}"), "/subApps");
+        assert!(asked.recv_timeout(Duration::from_millis(500)).is_err(), "it went there, and heard {said:?}");
     }
 }

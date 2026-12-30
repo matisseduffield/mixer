@@ -686,7 +686,7 @@ impl App {
         }
     }
 
-    fn listen(&mut self, ctx: &egui::Context, which: Option<usize>) {
+    pub(super) fn listen(&mut self, ctx: &egui::Context, which: Option<usize>) {
         if let Some(settings) = &mut self.settings {
             (settings.listening, settings.wrong) = (which, false);
         }
@@ -739,9 +739,11 @@ impl App {
 fn heard(ctx: &egui::Context) -> Keys {
     ctx.input(|i| {
         i.events.iter().find_map(|event| match event {
-            egui::Event::Key { key, pressed: true, modifiers, .. } => {
+            egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
                 let held = if modifiers.ctrl { keys::CTRL } else { 0 } | if modifiers.alt { keys::ALT } else { 0 } | if modifiers.shift { keys::SHIFT } else { 0 };
-                keys::named(key.name()).map(|key| (held, key))
+                // With Shift or AltGr held a digit goes by the sign that's on its key as well, such as "!". Windows still counts it as the digit.
+                let digit = physical_key.filter(|_| key.symbol_or_name().chars().count() == 1).and_then(|key| keys::named(key.name())).filter(|key| matches!(key, 0x30..=0x39));
+                keys::named(key.name()).or(digit).map(|key| (held, key))
             }
             _ => None,
         })
