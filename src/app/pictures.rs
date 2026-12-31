@@ -434,3 +434,19 @@ fn low_screens() {
         save(&screen, "own");
     }
 }
+
+/// The card that asks about new versions: `MIXER_PICTURES=<folder> cargo test only_the_question -- --ignored`
+#[test]
+#[ignore = "only when pictures are wanted"]
+fn only_the_question() {
+    let folder = std::path::PathBuf::from(std::env::var_os("MIXER_PICTURES").expect("MIXER_PICTURES says where they go"));
+    std::fs::create_dir_all(&folder).unwrap();
+    let save = |name: &str, screen: &Screen| screen.paper.draw(&screen.ctx, screen.size(), 2.0, GREEN_WALL).save(folder.join(format!("{name}.png"))).unwrap();
+    let mut s = Screen::scaled(made_up(&[("Discord", 64), ("Spotify", 28), ("Chrome", 97)]), 2.0);
+    s.app.updates.pretend_new();
+    s.open(false);
+    save("asks", &s);
+    s.app.updates.answer(renew::Answer::Itself);
+    let ctx = s.ctx.clone(); s.app.open_settings(&ctx, settings::Section::About); s.wait(0.5);
+    save("asks about", &s);
+}

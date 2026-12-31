@@ -628,7 +628,7 @@ impl App {
             kept.fill(&state);
         }
         self.prefs = Default::default();
-        self.updates.turn(false);
+        self.updates.reset();
         self.keep_prefs();
         if let Some(settings) = &mut self.settings {
             settings.sure = false;
@@ -738,7 +738,10 @@ impl App {
         {
             platform::show_folder(folder);
         }
-        notice::switch(ui, Rect::from_min_size(pos2(left, top + 114.0 + LINE_HIGH + 10.0), vec2(3.0 * wide + 20.0, notice::SWITCH)), &self.updates);
+        // The Store brings new versions, so there's no switch for them then.
+        if !notice::from_store() {
+            notice::switches(ui, Rect::from_min_size(pos2(left, top + 114.0 + LINE_HIGH + 10.0), vec2(3.0 * wide + 20.0, notice::SWITCHES)), &self.updates, "While it’s closed");
+        }
     }
 }
 
