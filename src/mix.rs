@@ -177,6 +177,17 @@ pub struct State {
     pub every: bool,
     /// Programs that no longer have the output they were given here, by their key. See `keep::Kept::given`.
     pub undone: Vec<String>,
+    /// See `keep::Kept::hush`. Nothing until that was read.
+    pub hush: Option<Hush>,
+}
+
+/// Whether the microphone is meant to be muted, whichever it is, and those that were muted here or while they were in use. Once it no longer
+/// is, they're let go of as well.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hush {
+    pub on: bool,
+    pub mics: BTreeSet<String>,
 }
 
 impl State {

@@ -9,6 +9,11 @@ it only talks to this PC, and online only to look for new versions if that's swi
   anything, but the Smooth taskbar (0.5.0) doesn't pass that click on. **Right-click** for the settings, Windows' own, and Quit.
 - The icon shows where the sound goes, and a crossed-out microphone while that's muted. If Windows has another one for calls, both are
   muted, and it only says so while both are.
+- Muted counts for whichever microphone is in use: another one that takes over is muted as well (`Hush` in `mix.rs`, `settle` in `sound.rs`),
+  also after a while without any, and after a restart. It doesn't matter whether that was done here, in Windows or with a button on the
+  headset. Once it's over, those that were muted along the way are let go of, and one that's unplugged as soon as it's back. One that was
+  muted before and by somebody else is left as it was, and at the start nothing is ever unmuted. A program that was told to use another
+  microphone than Windows' own still hears that one.
 - Rows are programs that play, or did in the last half hour, the latest first. If there are none, it's whatever could play, and
   without any of those it's the volume of everything. Six are in view; with more, the wheel over the logos goes through them.
 - Click a logo to mute. The drawings on the two buttons at the top do the same for everything and for the microphone. The wheel over a slider changes it by 2, a double-click makes it 100.

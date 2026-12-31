@@ -37,6 +37,7 @@ impl Reader {
         };
         let reader = Self { state, kept, file, shown, ask };
         reader.tell_rules();
+        reader.tell_hush();
         reader
     }
 
@@ -46,6 +47,14 @@ impl Reader {
             (kept.prefs.clone(), kept.given.clone())
         };
         self.ask(Ask::Rules(Rules { stays: prefs.stays, calls_along: prefs.calls_along, hidden: prefs.hidden.into_keys().collect(), own: prefs.own, given }));
+    }
+
+    /// How the microphones were left. If the file couldn't be read yet, nobody knows.
+    fn tell_hush(&self) {
+        let kept = self.kept.lock().unwrap();
+        if !kept.unread {
+            self.ask(Ask::Hushed(kept.hush.clone()));
+        }
     }
 
     pub fn prefs(&self) -> Prefs {
@@ -73,6 +82,7 @@ impl Reader {
         };
         self.ask(Ask::Calls(calls));
         self.tell_rules();
+        self.tell_hush();
         true
     }
 
@@ -129,8 +139,12 @@ fn take(state: &Mutex<State>, kept: &Mutex<Kept>, shown: &Mutex<Option<(Kind, St
         let mut kept = kept.lock().unwrap();
         let given = kept.given.len();
         kept.given.retain(|key, _| !fresh.undone.contains(key));
-        if kept.fill(&fresh) || kept.calls != *calls || kept.given.len() != given {
+        let hush = fresh.hush.is_some() && kept.hush != fresh.hush;
+        if kept.fill(&fresh) || kept.calls != *calls || kept.given.len() != given || hush {
             kept.calls = calls.clone();
+            if hush {
+                kept.hush = fresh.hush.clone();
+            }
             kept.keep(file);
         }
     }
@@ -157,7 +171,7 @@ fn follow(state: &Mutex<State>, kept: &Mutex<Kept>, shown: &Mutex<Option<(Kind, 
 /// Whether nothing but the loudness is different.
 fn only_louder(a: &State, b: &State) -> bool {
     let quiet = |app: &App| App { peak: 0.0, ..app.clone() };
-    (&a.outputs, &a.current, &a.mics, &a.mic, a.whole, a.talk, a.refused) == (&b.outputs, &b.current, &b.mics, &b.mic, b.whole, b.talk, b.refused) && a.apps.iter().map(quiet).eq(b.apps.iter().map(quiet))
+    (&a.outputs, &a.current, &a.mics, &a.mic, a.whole, a.talk, a.refused, &a.hush) == (&b.outputs, &b.current, &b.mics, &b.mic, b.whole, b.talk, b.refused, &b.hush) && a.apps.iter().map(quiet).eq(b.apps.iter().map(quiet))
 }
 
 /// The drawing on the bar and the words when pointing at it: where the sound goes.
@@ -282,6 +296,13 @@ mod tests {
         let calls = BTreeMap::from([("a".to_owned(), "chat".to_owned())]);
         hear(&calls);
         assert_eq!(Kept::load(&file).calls, calls);
+        // Nor is it forgotten that somebody was muted, and not knowing it changes nothing.
+        let hush = Some(mixer::mix::Hush { on: true, mics: ["m".to_owned()].into() });
+        state.lock().unwrap().hush = hush.clone();
+        hear(&calls);
+        state.lock().unwrap().hush = None;
+        hear(&BTreeMap::new());
+        assert_eq!(Kept::load(&file).hush, hush);
         let _ = std::fs::remove_file(file);
     }
 }

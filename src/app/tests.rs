@@ -524,7 +524,7 @@ fn a_choice_made_while_the_settings_cannot_be_opened_leaves_the_others_alone() {
     let mut s = Screen::with(THREE);
     let file = s.app.reader.file.clone();
     let mut before = Kept::default();
-    (before.prefs.step, before.calls) = (5, [("a".to_owned(), "b".to_owned())].into());
+    (before.prefs.step, before.calls, before.hush) = (5, [("a".to_owned(), "b".to_owned())].into(), Some(mixer::mix::Hush { on: true, ..Default::default() }));
     before.save(&file).unwrap();
     let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
     *s.app.reader.kept.lock().unwrap() = Kept::load(&file);
@@ -539,9 +539,9 @@ fn a_choice_made_while_the_settings_cannot_be_opened_leaves_the_others_alone() {
     s.app.again = Instant::now();
     s.app.try_again(&s.ctx.clone());
     assert_eq!((s.app.prefs.step, s.app.prefs.numbers), (5, false));
-    assert_eq!(s.asks(), [Ask::Calls(before.calls.clone())]);
+    assert_eq!(s.asks(), [Ask::Calls(before.calls.clone()), Ask::Hushed(before.hush.clone())]);
     let now = Kept::load(&file);
-    assert_eq!((&now.prefs, &now.calls), (&s.app.prefs, &before.calls));
+    assert_eq!((&now.prefs, &now.calls, &now.hush), (&s.app.prefs, &before.calls, &before.hush));
 }
 
 #[test]

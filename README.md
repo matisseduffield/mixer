@@ -7,6 +7,7 @@
 - **Set a volume** for each app that's playing. Click its logo to mute it, or the microphone at the top.
 - **Give an app its own output,** like music on the speakers. Switch it on in the settings, then right-click the app.
 - **Shortcuts** to open Mixer, swap the output or mute the microphone.
+- **Muted stays muted,** also when another microphone takes over.
 - **Name your devices,** and choose which ones and which apps show up.
 - **Light.** 8 MB of RAM at rest and one file of 7 MB, written in Rust. SteelSeries GG takes 209 MB, and 1.3 GB on the disk. [How it was measured](https://github.com/matisseduffield/kit/blob/main/docs/notes.md#how-light-they-are)
 

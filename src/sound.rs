@@ -2,7 +2,7 @@
 //! until Windows says something changed or somebody asks something, and only looks at how loud things are while the popup is open.
 
 use crate::{
-    mix::{self, Kind, Output, State, Stream, Whole},
+    mix::{self, Hush, Kind, Output, State, Stream, Whole},
     sonar::{self, Routes},
 };
 use std::{
@@ -40,6 +40,8 @@ pub enum Ask {
     Rules(Rules),
     /// Where calls went, see `Kept::calls`, if that was only read by now.
     Calls(BTreeMap<String, String>),
+    /// How the microphones were left the last time, see `Kept::hush`. Nothing if that was never written down.
+    Hushed(Option<Hush>),
     /// Windows said that something changed.
     Look,
     /// The same, but only about programs or how loud something is. Windows takes long to say which devices there are, and those are
@@ -231,6 +233,8 @@ struct Talk {
     id: String,
     whole: IAudioEndpointVolume,
     ear: IAudioEndpointVolumeCallback,
+    /// Whether it's muted or not like the one before it. Until then it only just took over.
+    settled: bool,
 }
 
 impl Drop for Talk {
@@ -459,6 +463,16 @@ struct Sound {
     talk: Option<Talk>,
     /// Another one that Windows has for calls. Muted counts for both.
     calls_talk: Option<Talk>,
+    /// Whether the microphone is meant to be muted, whichever it is.
+    hush: Hush,
+    /// What was written down about that is known by now, so this may take its place.
+    hush_read: bool,
+    /// There was nothing to know.
+    hush_new: bool,
+    /// Somebody muted it or not since the start, and that's newer than what was written down.
+    hush_said: bool,
+    /// Whether those in use were muted the last time. If that's different now, somebody else did it.
+    hush_seen: Option<bool>,
     rules: Rules,
     /// Where calls went, see `Kept::calls`.
     calls: BTreeMap<String, String>,
@@ -509,7 +523,7 @@ impl Sound {
     }
 
     fn on(devices: IMMDeviceEnumerator, ear: mpsc::Sender<Ask>, calls: BTreeMap<String, String>, policy: fn() -> Result<IPolicyConfig>) -> Self {
-        Self { devices, known: None, ear, places: HashMap::new(), sessions: BTreeMap::new(), heard: HashMap::new(), names: HashMap::new(), mixers: HashMap::new(), hushed: HashMap::new(), talk: None, calls_talk: None, rules: Rules::default(), calls, begun: Instant::now(), #[cfg(test)] skipped: 0, refused: false, trouble: false, policy, own_policy: || Err(E_NOTIMPL.into()), owns: None, going: HashMap::new(), routes: Routes::new(), before: Vec::new(), ask_sonar: |_, _| (), sonar_later: 0 }
+        Self { devices, known: None, ear, places: HashMap::new(), sessions: BTreeMap::new(), heard: HashMap::new(), names: HashMap::new(), mixers: HashMap::new(), hushed: HashMap::new(), talk: None, calls_talk: None, hush: Hush::default(), hush_read: false, hush_new: true, hush_said: false, hush_seen: None, rules: Rules::default(), calls, begun: Instant::now(), #[cfg(test)] skipped: 0, refused: false, trouble: false, policy, own_policy: || Err(E_NOTIMPL.into()), owns: None, going: HashMap::new(), routes: Routes::new(), before: Vec::new(), ask_sonar: |_, _| (), sonar_later: 0 }
     }
 
     /// In seconds since the start.
@@ -717,6 +731,7 @@ impl Sound {
         }
         let mut apps = mix::apps(&streams, &outputs, current.as_deref(), (now, self.rules.stays), &self.rules.hidden, |path| self.names.get(path).cloned().unwrap_or_default());
         self.follow_going(current.as_deref(), now);
+        self.hear_mute();
         let undone = if self.rules.own {
             for app in &mut apps {
                 app.own = self.own_of(&app.key).ok().flatten();
@@ -726,7 +741,7 @@ impl Sound {
         } else {
             self.take_back()
         };
-        State { undone, apps, whole: self.whole(current.as_deref()), talk: self.talk(), outputs, current, mics, mic, refused: self.refused, every: false }
+        State { undone, apps, whole: self.whole(current.as_deref()), talk: self.talk(), outputs, current, mics, mic, refused: self.refused, every: false, hush: self.hush_read.then(|| self.hush.clone()) }
     }
 
     /// Every process that plays for a program.
@@ -838,10 +853,118 @@ impl Sound {
 
     /// Follows the microphone to another one, or to the same one when it was unplugged in between. The one for calls too.
     fn listen_to_mic(&mut self, id: Option<&str>) {
+        // The last word of those that were in use until now.
+        self.hear_mute();
         let calls = self.default_of(eCapture, eCommunications).filter(|calls| Some(calls.as_str()) != id);
         let (now, for_calls) = (self.talk.take(), self.calls_talk.take());
         self.talk = self.listened(now, id);
         self.calls_talk = self.listened(for_calls, calls.as_deref());
+        self.settle();
+    }
+
+    fn in_use(&self) -> impl Iterator<Item = &Talk> {
+        self.talk.iter().chain(&self.calls_talk)
+    }
+
+    /// `None` if there's no microphone, or one doesn't answer: that isn't the same as not muted.
+    fn all_muted(&self) -> Option<bool> {
+        self.talk.as_ref()?;
+        self.in_use().map(|talk| level(&talk.whole).map(|now| now.muted)).collect::<Option<Vec<_>>>().map(|all| !all.contains(&false))
+    }
+
+    /// Somebody may have muted the microphone in Windows, or with a button on it, and that counts just as much as doing it here.
+    fn hear_mute(&mut self) {
+        let Some(now) = self.all_muted().filter(|_| self.in_use().all(|talk| talk.settled)) else { return };
+        if self.hush_seen.replace(now).is_none_or(|before| before == now) {
+            return;
+        }
+        (self.hush.on, self.hush_said) = (now, true);
+        let used: Vec<(String, bool)> = self.in_use().map(|talk| (talk.id.clone(), level(&talk.whole).is_some_and(|now| now.muted))).collect();
+        for (id, muted) in used {
+            if now { self.hush.mics.insert(id) } else { !muted && self.hush.mics.remove(&id) };
+        }
+        if !now {
+            self.let_go();
+        }
+    }
+
+    /// Mutes one, and remembers it if it wasn't already: only those are let go of again.
+    fn hush_one(&mut self, id: &str, whole: &IAudioEndpointVolume) -> bool {
+        let live = level(whole).is_some_and(|now| !now.muted) && unsafe { whole.SetMute(true, &OURS) }.is_ok();
+        live && self.hush.mics.insert(id.to_owned())
+    }
+
+    /// One that took over is as muted as the one before it. Otherwise whoever muted that one would be heard without knowing.
+    fn settle(&mut self) {
+        let fresh: Vec<(String, IAudioEndpointVolume)> = self.in_use().filter(|talk| !talk.settled).map(|talk| (talk.id.clone(), talk.whole.clone())).collect();
+        if fresh.is_empty() {
+            return;
+        }
+        let first = self.hush_seen.is_none() && !self.hush_said;
+        let live = |whole: &IAudioEndpointVolume| level(whole).is_some_and(|now| !now.muted);
+        let unmuted: Vec<&String> = fresh.iter().filter(|(id, whole)| self.hush.mics.contains(id) && live(whole)).map(|(id, _)| id).collect();
+        if first && !unmuted.is_empty() {
+            // It was muted when Mixer closed, so somebody wanted to be heard since.
+            self.hush.on = false;
+            self.hush.mics.retain(|id| !unmuted.contains(&id));
+        }
+        for (id, whole) in &fresh {
+            if self.hush.on {
+                self.hush_one(id, whole);
+            // It wasn't there when the others were let go of. At the start nothing is ever unmuted: a lot may have happened since.
+            } else if !first && self.hush.mics.contains(id) && unsafe { whole.SetMute(false, &OURS) }.is_ok() {
+                self.hush.mics.remove(id);
+            }
+        }
+        self.talk.iter_mut().chain(&mut self.calls_talk).for_each(|talk| talk.settled = true);
+        self.hush_seen = self.all_muted();
+        // With nothing written down, what the icon says at the start is what counts.
+        if first && self.hush_new {
+            self.hush.on = self.hush_seen == Some(true);
+        }
+    }
+
+    /// Nobody is muted any more, so those that aren't in use needn't be either. What's unplugged has to wait until it's back.
+    fn let_go(&mut self) {
+        let used: Vec<String> = self.in_use().map(|talk| talk.id.clone()).collect();
+        let devices = &self.devices;
+        self.hush.mics.retain(|id| used.contains(id) || open(devices, id).and_then(|whole| unsafe { whole.SetMute(false, &OURS) }.ok()).is_none());
+    }
+
+    fn mute_talk(&mut self, on: bool) {
+        (self.hush.on, self.hush_said) = (on, true);
+        let used: Vec<(String, IAudioEndpointVolume)> = self.in_use().map(|talk| (talk.id.clone(), talk.whole.clone())).collect();
+        for (id, whole) in &used {
+            if on {
+                self.hush_one(id, whole);
+            } else if unsafe { whole.SetMute(false, &OURS) }.is_ok() {
+                self.hush.mics.remove(id);
+            }
+        }
+        if !on {
+            self.let_go();
+        }
+        self.hush_seen = self.all_muted();
+    }
+
+    /// How it was left the last time.
+    fn recall(&mut self, last: Option<Hush>) {
+        self.hush_read = true;
+        let Some(last) = last else { return };
+        self.hush.mics.extend(last.mics);
+        if !self.hush_said {
+            (self.hush.on, self.hush_new, self.hush_seen) = (last.on, false, None);
+            self.talk.iter_mut().chain(&mut self.calls_talk).for_each(|talk| talk.settled = false);
+            self.settle();
+        }
+    }
+
+    /// While it's meant to be muted, nothing comes before that when Windows takes another microphone.
+    fn follow_mute(&mut self) {
+        if self.hush.on {
+            let mic = self.default_of(eCapture, eMultimedia);
+            self.listen_to_mic(mic.as_deref());
+        }
     }
 
     fn listened(&self, now: Option<Talk>, id: Option<&str>) -> Option<Talk> {
@@ -851,10 +974,10 @@ impl Sound {
         // It stops listening to that one before it begins with the next.
         drop(now);
         id.and_then(|id| unsafe {
-            let whole: IAudioEndpointVolume = self.devices.GetDevice(PCWSTR(wide(id).as_ptr())).ok()?.Activate(CLSCTX_ALL, None).ok()?;
+            let whole = open(&self.devices, id)?;
             let ear: IAudioEndpointVolumeCallback = Ear(self.ear.clone()).into();
             whole.RegisterControlChangeNotify(&ear).ok()?;
-            Some(Talk { id: id.to_owned(), whole, ear })
+            Some(Talk { id: id.to_owned(), whole, ear, settled: false })
         })
     }
 
@@ -945,7 +1068,8 @@ impl Sound {
                 Ask::Own(key, to) => self.refused = !self.give(key, to.as_deref()),
                 Ask::WholeMute(on) => drop(whole().map(|w| w.SetMute(*on, &OURS))),
                 Ask::TalkVolume(to) => return self.talk.as_ref().is_some_and(|t| t.whole.SetMasterVolumeLevelScalar(f32::from(*to) / 100.0, &OURS).is_ok()),
-                Ask::TalkMute(on) => self.talk.iter().chain(&self.calls_talk).for_each(|t| drop(t.whole.SetMute(*on, &OURS))),
+                Ask::TalkMute(on) => self.mute_talk(*on),
+                Ask::Hushed(last) => self.recall(last.clone()),
                 Ask::Rules(rules) => self.rules = rules.clone(),
                 Ask::Calls(calls) => add_calls(&mut self.calls, calls.clone()),
                 Ask::Output(id) => {
@@ -956,7 +1080,13 @@ impl Sound {
                 Ask::Watch(false) => return !std::mem::take(&mut self.refused),
                 Ask::Input(id) => {
                     self.known = None;
+                    // Muted before anybody can hear it.
+                    let ahead = if self.hush.on { open(&self.devices, id).filter(|whole| self.hush_one(id, whole)) } else { None };
                     self.refused = !self.choose_mic(id);
+                    if let Some(whole) = ahead.filter(|_| self.refused) {
+                        let _ = whole.SetMute(false, &OURS);
+                        self.hush.mics.remove(id);
+                    }
                     // What's asked for next, before anybody looks, is about this one.
                     let now = self.default_of(eCapture, eMultimedia);
                     self.listen_to_mic(now.as_deref());
@@ -999,6 +1129,10 @@ impl Sound {
     }
 }
 
+fn open(devices: &IMMDeviceEnumerator, id: &str) -> Option<IAudioEndpointVolume> {
+    unsafe { devices.GetDevice(PCWSTR(wide(id).as_ptr())).ok()?.Activate(CLSCTX_ALL, None).ok() }
+}
+
 /// What's known already is newer, and stays.
 fn add_calls(to: &mut BTreeMap<String, String>, late: BTreeMap<String, String>) {
     for (at, calls) in late {
@@ -1023,7 +1157,7 @@ fn expect(state: &mut State, ask: &Ask) {
         Ask::WholeMute(on) => state.whole.muted = *on,
         Ask::TalkVolume(to) => state.talk.volume = *to,
         Ask::TalkMute(on) => state.talk.muted = *on,
-        Ask::Watch(_) | Ask::Look | Ask::Programs | Ask::Sonar(_) | Ask::Rules(_) | Ask::Calls(_) => {}
+        Ask::Watch(_) | Ask::Look | Ask::Programs | Ask::Sonar(_) | Ask::Rules(_) | Ask::Calls(_) | Ask::Hushed(_) => {}
     }
 }
 
@@ -1077,8 +1211,21 @@ impl<F: Fn(&BTreeMap<String, String>)> Desk<F> {
             }
         }
         // Changes come in bunches, such as while a program fades. With nobody watching, a bunch gets the time to arrive.
-        if !self.watched && asks.iter().all(|ask| matches!(ask, Ask::Look | Ask::Programs)) {
-            std::thread::sleep(Duration::from_millis(30));
+        let news = |ask: &Ask| matches!(ask, Ask::Look | Ask::Programs);
+        if asks.contains(&Ask::Look) {
+            self.sound.follow_mute();
+        }
+        if !self.watched && asks.iter().all(news) {
+            let until = Instant::now() + Duration::from_millis(30);
+            while asks.last().is_none_or(news)
+                && let Ok(ask) = self.asked.recv_timeout(until.saturating_duration_since(Instant::now()))
+            {
+                // It can't wait that long: Windows says that a microphone is gone before it says which one is next.
+                if ask == Ask::Look {
+                    self.sound.follow_mute();
+                }
+                asks.push(ask);
+            }
         }
         // All of them are done, and looked at once.
         asks.extend(self.asked.try_iter());
@@ -1179,7 +1326,7 @@ pub fn start(state: Arc<Mutex<State>>, calls: BTreeMap<String, String>, changed:
     let (ask, asked) = mpsc::channel();
     let (ear, ready) = (ask.clone(), mpsc::channel());
     std::thread::spawn(move || {
-        let (mut watched, mut tries, mut rules, mut calls) = (false, 0, Rules::default(), calls);
+        let (mut watched, mut tries, mut rules, mut calls, mut hushed) = (false, 0, Rules::default(), calls, None);
         // Started along with Windows, its sound may not be there yet.
         let sound = loop {
             if let Ok(sound) = Sound::new(ear.clone(), calls.clone()) {
@@ -1196,12 +1343,16 @@ pub fn start(state: Arc<Mutex<State>>, calls: BTreeMap<String, String>, changed:
                     Ask::Watch(on) => watched = on,
                     Ask::Rules(new) => rules = new,
                     Ask::Calls(late) => add_calls(&mut calls, late),
+                    Ask::Hushed(last) => hushed = Some(last),
                     _ => {}
                 }
             }
             tries += 1;
         };
-        let sound = Sound { rules, ..sound };
+        let mut sound = Sound { rules, ..sound };
+        if let Some(last) = hushed {
+            sound.recall(last);
+        }
         let mut desk = Desk::new(sound, asked, state, watched, changed);
         let _ = ready.0.send(());
         while desk.turn() {}

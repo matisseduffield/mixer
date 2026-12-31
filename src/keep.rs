@@ -1,6 +1,6 @@
 //! What is kept for next time: the two outputs on the switch, and where the popup was.
 
-use crate::mix::{Kind, Output, State};
+use crate::mix::{Hush, Kind, Output, State};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -191,6 +191,8 @@ pub struct Kept {
     /// Programs that were given an output here, by their key, and which one. Windows remembers that by itself: this is only to undo it once
     /// it's switched off, for those that don't run then as soon as they do.
     pub given: BTreeMap<String, String>,
+    /// Whether the microphone was muted, so that another one is too if it takes over while Mixer is closed.
+    pub hush: Option<Hush>,
     pub anchor: Option<(i32, i32)>,
     pub prefs: Prefs,
     /// Favourites that were plugged in elsewhere, from which id to which. The popup has a copy of `prefs` where that has to be done too.
@@ -306,7 +308,7 @@ impl Kept {
         }
         // One by one, so that a side that can't be read doesn't take the other along.
         let pairs = |what: &str| all[what].as_object().into_iter().flatten().filter_map(|(at, to)| Some((at.clone(), to.as_str()?.to_owned()))).collect();
-        Some(Self { switch: [0, 1].map(|side| read(all["switch"].get(side))), picked: read(all.get("picked")).unwrap_or_default(), calls: pairs("calls"), given: pairs("given"), anchor: read(all.get("anchor")), prefs: Prefs::read(&all["prefs"]), moved: Vec::new(), unread: false, unsaved: false })
+        Some(Self { switch: [0, 1].map(|side| read(all["switch"].get(side))), picked: read(all.get("picked")).unwrap_or_default(), calls: pairs("calls"), given: pairs("given"), hush: read(all.get("hush")), anchor: read(all.get("anchor")), prefs: Prefs::read(&all["prefs"]), moved: Vec::new(), unread: false, unsaved: false })
     }
 
     /// Saves it, and remembers if that failed.

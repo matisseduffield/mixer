@@ -1374,3 +1374,203 @@ fn a_busy_start_does_not_use_up_the_tries() {
     s.desk.turn();
     assert_eq!((s.shown.lock().unwrap().whole.volume, s.desk.wake), (70, None));
 }
+
+/// Windows takes these microphones for everything.
+fn takes(mics: &[&'static str], now: &str) {
+    world(|w| (w.mics, w.mic) = (mics.to_vec(), [now; 3].map(Into::into)));
+}
+
+fn silent() -> Vec<String> {
+    world(|w| w.silent.iter().cloned().collect())
+}
+
+fn talks(s: &Scene) -> bool {
+    !s.shown.lock().unwrap().talk.muted
+}
+
+#[test]
+fn whoever_is_muted_stays_muted_on_the_next_microphone() {
+    takes(&["desk", "boom"], "desk");
+    let mut s = scene();
+    s.ask(Ask::TalkMute(true));
+    // The headset's battery is empty, or somebody chose another one in Windows.
+    takes(&["boom"], "boom");
+    s.ask(Ask::Look);
+    assert_eq!((silent(), talks(&s)), (vec!["boom".to_owned(), "desk".to_owned()], false));
+    // Heard again, and then the first one is too, as soon as it's back.
+    s.ask(Ask::TalkMute(false));
+    assert!(talks(&s) && !silent().contains(&"boom".to_owned()));
+    takes(&["desk", "boom"], "desk");
+    s.ask(Ask::Look);
+    assert!(silent().is_empty() && talks(&s), "{:?}", silent());
+}
+
+#[test]
+fn a_mute_outlasts_a_while_without_any_microphone() {
+    takes(&["desk"], "desk");
+    let mut s = scene();
+    s.ask(Ask::TalkMute(true));
+    world(|w| (w.mics, w.mic) = Default::default());
+    s.ask(Ask::Look);
+    takes(&["boom"], "boom");
+    s.ask(Ask::Look);
+    assert!(!talks(&s));
+}
+
+#[test]
+fn another_microphone_for_calls_alone_is_muted_too() {
+    takes(&["desk", "boom"], "desk");
+    let mut s = scene();
+    s.ask(Ask::TalkMute(true));
+    world(|w| w.mic[2] = "boom".into());
+    s.ask(Ask::Look);
+    assert!(!talks(&s) && silent().len() == 2);
+    // It's no longer in use, and still nobody is left muted by accident.
+    world(|w| w.mic[2] = "desk".into());
+    s.ask(Ask::Look);
+    s.ask(Ask::TalkMute(false));
+    assert!(silent().is_empty());
+}
+
+#[test]
+fn a_mute_from_a_button_on_the_microphone_or_from_windows_counts_as_well() {
+    takes(&["desk", "boom"], "desk");
+    let mut s = scene();
+    world(|w| w.silent.insert("desk".into()));
+    s.ask(Ask::Programs);
+    takes(&["desk", "boom"], "boom");
+    s.ask(Ask::Look);
+    assert!(!talks(&s));
+    // And the other way round.
+    world(|w| w.silent.remove("boom"));
+    s.ask(Ask::Programs);
+    assert!(talks(&s));
+    takes(&["desk", "boom"], "desk");
+    s.ask(Ask::Look);
+    assert!(talks(&s));
+}
+
+#[test]
+fn a_microphone_that_somebody_else_keeps_muted_is_left_alone() {
+    // A webcam's, say, that was switched off in Windows for good.
+    world(|w| w.silent.insert("webcam".into()));
+    takes(&["desk", "webcam"], "desk");
+    let mut s = scene();
+    s.ask(Ask::Hushed(None));
+    takes(&["webcam"], "webcam");
+    s.ask(Ask::Look);
+    assert!(!talks(&s));
+    // Nobody muted the first one.
+    takes(&["desk", "webcam"], "desk");
+    s.ask(Ask::Look);
+    assert_eq!((talks(&s), silent()), (true, vec!["webcam".to_owned()]));
+    // Muted and heard again on the way past, it's as it was.
+    s.ask(Ask::TalkMute(true));
+    takes(&["desk", "webcam"], "webcam");
+    s.ask(Ask::Look);
+    takes(&["desk", "webcam"], "desk");
+    s.ask(Ask::Look);
+    s.ask(Ask::TalkMute(false));
+    assert_eq!(silent(), ["webcam"]);
+}
+
+#[test]
+fn a_microphone_is_muted_before_it_is_chosen() {
+    takes(&["desk", "boom"], "desk");
+    let mut s = scene();
+    s.ask(Ask::TalkMute(true));
+    world(|w| (w.refuses, w.lies) = (Some(eConsole), false));
+    s.ask(Ask::Input("boom".into()));
+    // Refused, so it's nobody's business.
+    assert_eq!((silent(), talks(&s)), (vec!["desk".to_owned()], false));
+    world(|w| w.refuses = None);
+    s.ask(Ask::Input("boom".into()));
+    assert_eq!((silent().len(), talks(&s)), (2, false));
+}
+
+/// What would be written down.
+fn left(s: &Scene) -> Hush {
+    s.shown.lock().unwrap().hush.clone().unwrap()
+}
+
+#[test]
+fn a_mute_is_remembered_for_the_next_start() {
+    takes(&["desk", "boom"], "desk");
+    let mut s = scene();
+    assert_eq!(s.shown.lock().unwrap().hush, None, "nothing is written over what wasn't read");
+    s.ask(Ask::Hushed(None));
+    s.ask(Ask::TalkMute(true));
+    let kept = left(&s);
+    assert_eq!(kept, Hush { on: true, mics: ["desk".to_owned()].into() });
+    // Another one took over while the PC was off. It's found before what was written down is told, or after.
+    takes(&["desk", "boom"], "boom");
+    let mut s = scene();
+    assert!(talks(&s));
+    s.ask(Ask::Hushed(Some(kept.clone())));
+    assert!(!talks(&s));
+    s.ask(Ask::TalkMute(false));
+    assert!(silent().is_empty() && left(&s) == Hush::default());
+    // Without any microphone at first.
+    world(|w| (w.mics, w.mic) = Default::default());
+    let mut s = scene();
+    s.ask(Ask::Hushed(Some(kept)));
+    takes(&["boom"], "boom");
+    s.ask(Ask::Look);
+    assert!(!talks(&s));
+}
+
+#[test]
+fn at_the_start_nobody_is_muted_or_heard_against_their_will() {
+    let kept = |on: bool, mics: &[&str]| Some(Hush { on, mics: mics.iter().map(|id| (*id).to_owned()).collect() });
+    // Somebody unmuted it in Windows while Mixer was closed.
+    takes(&["desk", "boom"], "desk");
+    let mut s = scene();
+    s.ask(Ask::Hushed(kept(true, &["desk"])));
+    assert!(talks(&s) && !left(&s).on);
+    // Muted at the start for whatever reason: that stays, and the next one is as muted as the icon said.
+    for last in [None, kept(false, &["desk"])] {
+        world(|w| w.silent = ["desk".to_owned()].into());
+        takes(&["desk", "boom"], "desk");
+        let mut s = scene();
+        let new = last.is_none();
+        s.ask(Ask::Hushed(last));
+        assert!(!talks(&s));
+        takes(&["desk", "boom"], "boom");
+        s.ask(Ask::Look);
+        assert_eq!(talks(&s), !new);
+    }
+    // Said since, that's newer than what was read late.
+    world(|w| w.silent.clear());
+    takes(&["desk", "boom"], "desk");
+    let mut s = scene();
+    s.ask(Ask::TalkMute(true));
+    s.ask(Ask::Hushed(kept(false, &["boom"])));
+    assert!(!talks(&s) && left(&s) == kept(true, &["boom", "desk"]).unwrap());
+}
+
+#[test]
+fn a_microphone_that_does_not_answer_is_not_one_that_was_unmuted() {
+    takes(&["desk", "boom"], "desk");
+    let mut s = scene();
+    s.ask(Ask::TalkMute(true));
+    world(|w| w.off = true);
+    s.ask(Ask::Programs);
+    world(|w| (w.off, w.age) = (false, 1));
+    takes(&["desk", "boom"], "boom");
+    s.ask(Ask::Look);
+    assert!(!talks(&s));
+}
+
+#[test]
+fn the_next_microphone_is_muted_without_waiting_for_the_rest() {
+    takes(&["desk", "boom"], "desk");
+    let mut s = scene();
+    s.ask(Ask::TalkMute(true));
+    // Windows is slow to say which outputs there are, and by then it's muted already.
+    takes(&["boom"], "boom");
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let at = seen.clone();
+    world(|w| w.meanwhile = Some(Box::new(move || *at.borrow_mut() = silent())));
+    s.ask(Ask::Look);
+    assert!(seen.borrow().contains(&"boom".to_owned()));
+}
