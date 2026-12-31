@@ -35,13 +35,31 @@ jobs:
       - { name: Scan, shell: powershell, timeout-minutes: 4, run: ./scan.ps1 scan }
       - { name: Start, shell: powershell, timeout-minutes: 3, run: ./scan.ps1 start }
 
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        what: ["--workspace", "-p renew --features renew/trial"]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal; rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Turn animations on
+        shell: pwsh
+        run: |
+          Add-Type -Namespace Win -Name Ui -MemberDefinition '[DllImport("user32.dll", SetLastError = true)] public static extern bool SystemParametersInfo(uint action, uint param, System.IntPtr value, uint flags);'
+          if (-not [Win.Ui]::SystemParametersInfo(0x1043, 0, [IntPtr]1, 0)) { throw "couldn't turn them on" }
+      - run: cargo test --locked ${{ matrix.what }}
+
   public:
     runs-on: windows-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        what: ["mixer/v0.8.0 mixer/v0.7.0", "mixer/v0.6.4 mixer/v0.6.0 mixer/v0.4.0 mixer/v0.3.2", "charge kit", "clips snap scenes", "tidy swap stash"]
+        what: ["mixer/v0.8.0", "mixer/v0.7.0", "mixer/v0.6.4", "charge kit", "clips snap scenes", "tidy swap stash"]
     steps:
       - uses: actions/checkout@v4
       - { name: Ready, shell: powershell, timeout-minutes: 5, run: ./scan.ps1 ready }

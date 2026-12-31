@@ -39,7 +39,9 @@ switch ($what) {
   }
   'start' {
     foreach ($f in Get-ChildItem got\*.exe) {
-      try { $p = Start-Process $f.FullName -PassThru -ErrorAction Stop } catch { "$($f.Name) NOT STARTED: $_"; continue }
+      # Not by way of the shell: that asks first whether a file from the internet may run, and nobody's there to answer.
+      $how = New-Object Diagnostics.ProcessStartInfo $f.FullName; $how.UseShellExecute = $false; $how.WorkingDirectory = "$PWD\got"
+      try { $p = [Diagnostics.Process]::Start($how) } catch { "$($f.Name) NOT STARTED: $_"; continue }
       Start-Sleep 20; "$($f.Name): there $(Test-Path $f.FullName), ended $($p.HasExited) $($p.ExitCode)"
       if (-not $p.HasExited) { $p.Kill() }
     }
