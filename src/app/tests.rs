@@ -68,7 +68,7 @@ impl Screen {
     }
 
     pub fn size(&self) -> Vec2 {
-        if self.app.settings.is_some() { settings::SETTINGS } else { self.app.whole(&self.app.state()) }
+        if self.app.settings.is_some() { settings::SETTINGS } else { let whole = self.app.whole(&self.app.state()); whole + vec2(0.0, self.app.above(&self.ctx, whole.y)) }
     }
 
     fn asks(&self) -> Vec<Ask> {
@@ -1690,6 +1690,39 @@ fn opened() -> Screen {
     let mut s = Screen::with(THREE);
     s.open(false);
     s
+}
+
+/// Every time it opens until there's an answer, and never after.
+#[test]
+fn it_asks_once_how_someone_wants_new_versions() {
+    const ASKS: &str = "Keep Mixer up to date?";
+    for (answer, on, auto) in [("Automatically", true, true), ("Just tell me", true, false), ("No", false, false)] {
+        let mut s = Screen::with(THREE);
+        s.open(false);
+        let (small, page) = (s.size(), s.app.page);
+        assert!(!s.words().contains(&ASKS));
+        s.app.updates.pretend_new();
+        for _ in 0..2 {
+            s.app.close();
+            s.open(false);
+            assert_eq!(s.size() - small, vec2(0.0, 114.0));
+            assert!(s.words().contains(&ASKS) && s.app.page == page);
+            assert!(!s.app.updates.on() && !s.app.reader.file.with_file_name("updates.json").exists(), "nothing goes online before that");
+        }
+        // Beside its buttons nothing happens, and the popup stays.
+        s.click(s.texts.iter().find(|(text, _)| text == ASKS).unwrap().1.center());
+        assert!(s.app.updates.asks() && s.words().contains(&ASKS) && s.app.page == page);
+        s.click_on(answer);
+        s.wait(0.5);
+        assert_eq!((s.app.updates.on(), s.app.updates.auto()), (on, auto));
+        assert!(!s.words().contains(&ASKS) && s.app.page == page);
+        s.app.close();
+        s.open(false);
+        assert!(!s.words().contains(&ASKS) && s.size() == small);
+        s.app.open_settings(&s.ctx.clone(), settings::Section::About); s.wait(0.5);
+        s.click_on("Update automatically");
+        assert_eq!((s.app.updates.on(), s.app.updates.auto()), (on, !auto));
+    }
 }
 
 #[test]

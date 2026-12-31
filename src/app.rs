@@ -190,6 +190,7 @@ impl App {
             app.unseen = false;
             app.free = platform::free_height();
             app.watch(true);
+            app.asks_again(&cc.egui_ctx);
             motion::begin(&cc.egui_ctx, opening());
             // Windows may have given the focus to nobody.
             platform::watch();
@@ -251,6 +252,16 @@ impl App {
         }
     }
 
+    /// Whether the card that asks about new versions is there this time.
+    fn asks_again(&self, ctx: &egui::Context) {
+        notice::opened(ctx, &self.updates, (!cfg!(test)).then(platform::room));
+    }
+
+    /// How much higher the window is for it, over a popup that's this high.
+    fn above(&self, ctx: &egui::Context, high: f32) -> f32 {
+        if self.page == Page::Main { notice::extra(ctx, high - 2.0 * ROOM) } else { 0.0 }
+    }
+
     fn take_events(&mut self, ctx: &egui::Context) {
         // Someone went elsewhere instead of pressing new keys. The old ones wouldn't do anything until the settings are closed.
         if self.settings.as_ref().is_some_and(settings::Settings::listening) && ctx.input(|i| i.viewport().focused == Some(false)) {
@@ -277,6 +288,7 @@ impl App {
                     (self.drawer, self.under, self.tuck) = (0.0, 0.0, 0.0);
                     (self.opened, self.had_focus) = (Instant::now(), false);
                     self.watch(true);
+                    self.asks_again(ctx);
                     // Written down once it closes: saving takes a moment, and the popup would come that much later.
                     let mut kept = self.reader.kept.lock().unwrap();
                     let here = platform::anchor();
@@ -679,10 +691,13 @@ impl App {
         let whole = self.whole(&state);
         // It's drawn against the bar, wherever the window is by now: when that grows, nothing below the list moves.
         let seen = if self.page == Page::Main { window_size(Page::Main, self.many()) + vec2(0.0, self.extra(&state) + self.drawer + self.under - self.tuck) } else { whole };
-        let top = if platform::hangs() { 0.0 } else { motion::near(&ctx, ctx.content_rect().height() - seen.y) };
-        let sheet = Rect::from_min_size(pos2(0.0, top), seen).shrink(ROOM);
+        let above = self.above(&ctx, seen.y);
+        let top = if platform::hangs() { 0.0 } else { motion::near(&ctx, ctx.content_rect().height() - seen.y - above) };
+        let all = Rect::from_min_size(pos2(0.0, top), seen + vec2(0.0, above)).shrink(ROOM);
+        let sheet = notice::beside(&ctx, all, above);
+        let asks = notice::card_at(&ctx, all);
         let (focused, escape, beside) = ctx.input(|i| {
-            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at) && !(self.page == Page::Main && notice::on_badge(&self.updates, sheet, at)));
+            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at) && !(self.page == Page::Main && notice::on_badge(&self.updates, sheet, at)) && !asks.is_some_and(|card| card.contains(at)));
             (i.viewport().focused == Some(true), i.key_pressed(Key::Escape), beside)
         });
         let again = self.second_click(&ctx);
@@ -712,7 +727,8 @@ impl App {
         };
         egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
             // It comes up a little from the bar.
-            let sheet = sheet.translate(vec2(0.0, motion::near(ui.ctx(), 8.0 * (1.0 - open))));
+            let up = vec2(0.0, motion::near(ui.ctx(), 8.0 * (1.0 - open)));
+            let (sheet, all) = (sheet.translate(up), all.translate(up));
             ui.multiply_opacity(open);
             look::sheet(ui.painter(), sheet);
             if again {
@@ -720,7 +736,12 @@ impl App {
                 ui.visuals_mut().disabled_alpha = 1.0;
                 ui.disable();
             }
-            match self.page {
+            let page = self.page;
+            let logo = self.mark(ui.ctx(), 56.0);
+            let draw = |painter: &Painter, at: Pos2, big: f32| {
+                painter.image(logo.id(), Rect::from_center_size(at, Vec2::splat(big)), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+            };
+            match page {
                 Page::Main => {
                     self.buttons(ui, sheet, &state);
                     self.programs(ui, sheet, &state, open);
@@ -738,14 +759,15 @@ impl App {
                 }
                 Page::Menu => self.menu(ui, sheet),
                 Page::News => {
-                    let logo = self.mark(ui.ctx(), 56.0);
-                    let draw = |painter: &Painter, at: Pos2, big: f32| {
-                        painter.image(logo.id(), Rect::from_center_size(at, Vec2::splat(big)), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
-                    };
-                    if !notice::page(ui, sheet, &self.updates, NAME, draw) {
+                    if !notice::page(ui, sheet, &self.updates, NAME, &draw) {
                         self.page = Page::Main;
                     }
                 }
+            }
+            if page == Page::Main && self.page == Page::Main && self.settings.is_none()
+                && let Some(answer) = notice::ask(ui, all, NAME, &draw)
+            {
+                self.updates.answer(answer);
             }
         });
         self.focus = ctx.memory(|m| m.focused());
@@ -756,6 +778,7 @@ impl App {
         self.lively.store(self.page == Page::Main && self.prefs.loud, Relaxed);
         // Another page may have been asked for just now.
         let size = if escape || beside || left { whole } else { self.whole(&state) };
+        let size = size + vec2(0.0, self.above(&ctx, size.y));
         let size = (size * ctx.pixels_per_point()).round();
         if size != self.size {
             self.size = size;
@@ -1087,7 +1110,7 @@ impl eframe::App for App {
         if self.updates.stage() == Stage::Ready {
             self.keep_place();
         }
-        notice::tend(&self.updates, NAME, true);
+        notice::tend(&self.updates, NAME, true, true);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
