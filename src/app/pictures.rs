@@ -233,36 +233,6 @@ fn pictures() {
     super::tests::found(&screen, Stage::Found);
     screen.wait(0.5);
     save("update about", &screen);
-    let mut screen = settings(Section::Devices);
-    save("s1 devices", &screen);
-    screen.click_on("Favourite 2");
-    save("s2 favourite", &screen);
-    screen.app.close();
-    let mut screen = settings(Section::Devices);
-    screen.click_on("Yeti X Headphone socket");
-    save("s3 one device", &screen);
-    let mut screen = settings(Section::Apps);
-    screen.click_on("Slack");
-    screen.click_on("Zoom");
-    save("s4 apps", &screen);
-    screen.click_on("An output for each app");
-    save("s4 apps, own output", &screen);
-    let mut screen = start(made_up(&[]), true);
-    screen.app.open_settings(&screen.ctx.clone(), Section::Apps);
-    screen.wait(0.5);
-    save("s5 no apps", &screen);
-    let mut screen = settings(Section::Popup);
-    save("s6 popup", &screen);
-    screen.click_on("Advanced options");
-    save("s7 popup advanced", &screen);
-    let mut screen = settings(Section::General);
-    screen.app.prefs.keys = [Some((3, 0x4D)), None, None];
-    screen.click_on("Mute microphone");
-    save("s8 general", &screen);
-    screen.click_on("Advanced options");
-    save("s9 general advanced", &screen);
-    save("sA about", &settings(Section::About));
-
     // What they change.
     let mut screen = start(made_up(DESIGN), false);
     (screen.app.prefs.names, screen.app.prefs.whole) = (true, true);
@@ -377,6 +347,63 @@ fn names_going_by() {
         screen.wait([1.0, 0.6, 4.0][at - 1]);
         save(&screen, at);
     }
+}
+
+/// The settings, page by page: `MIXER_PICTURES=<folder> cargo test settings_pictures -- --ignored`
+#[test]
+#[ignore = "only when pictures are wanted"]
+fn settings_pictures() {
+    use settings::Section;
+    let folder = std::path::PathBuf::from(std::env::var_os("MIXER_PICTURES").expect("MIXER_PICTURES says where they go"));
+    let save = |name: &str, screen: &Screen| screen.paper.draw(&screen.ctx, screen.size(), 2.0, GREEN_WALL).save(folder.join(format!("{name}.png"))).unwrap();
+    const MORE: &[(&str, u8)] = &[("Discord", 64), ("Spotify", 28), ("Steam", 80), ("Chrome", 97), ("Zoom", 12), ("Slack", 40), ("Vlc", 5), ("Starfall", 50)];
+    let page = |section: Section| {
+        let mut screen = Screen::scaled(made_up(MORE), 2.0);
+        screen.app.open_settings(&screen.ctx.clone(), section);
+        screen.wait(0.5);
+        screen
+    };
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let mut screen = page(Section::Devices);
+            save("s1 devices", &screen);
+            screen.click_on("Favourite 2");
+            save("s2 favourite", &screen);
+            let mut screen = page(Section::Devices);
+            screen.click_on("Yeti X Headphone socket");
+            save("s3 one device", &screen);
+        });
+        threads.spawn(|| {
+            let mut screen = page(Section::Apps);
+            screen.click_on("Slack");
+            screen.click_on("Zoom");
+            save("s4 apps", &screen);
+            screen.click_on("An output for each app");
+            save("s4 apps, own output", &screen);
+            let mut screen = Screen::scaled(made_up(&[]), 2.0);
+            screen.app.open_settings(&screen.ctx.clone(), Section::Apps);
+            screen.wait(0.5);
+            save("s5 no apps", &screen);
+        });
+        threads.spawn(|| {
+            let mut screen = page(Section::Popup);
+            save("s6 popup", &screen);
+            screen.click_on("Show numbers");
+            save("s7 popup changed", &screen);
+            save("sA about", &page(Section::About));
+        });
+        threads.spawn(|| {
+            let mut screen = page(Section::General);
+            screen.app.prefs.keys = [Some((3, 0x4D)), None, Some((3, 0x58))];
+            screen.wait(0.1);
+            save("s8 general", &screen);
+            screen.app.taken[2] = true;
+            screen.app.problem = true;
+            screen.click_on("Swap output");
+            screen.click_on("Reset settings");
+            save("s9 general in trouble", &screen);
+        });
+    });
 }
 
 /// Eight programs and a list open, on the screens of small laptops.

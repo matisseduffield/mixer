@@ -1,6 +1,6 @@
 //! The settings: an ordinary window with a sidebar.
 
-use super::{parts::*, *};
+use super::{panes::*, parts::*, *};
 use crate::{icons::Icon, keys};
 use egui::{Stroke, StrokeKind};
 use mixer::{keep::Keys, mix::{STAYS, is_silent}};
@@ -9,13 +9,16 @@ pub const SETTINGS: Vec2 = vec2(860.0, 580.0);
 const SIDE: f32 = 192.0;
 const EDGE: f32 = 24.0;
 const BAR: Color32 = Color32::from_rgb(0x1B, 0x1D, 0x1F);
-/// A line of a card, and one of the devices.
+/// The line below a device's name, and one of the devices.
 const LINE_HIGH: f32 = 46.0;
-const DEVICE: f32 = 44.0;
+const DEVICE: f32 = 42.0;
 const DEVICES: usize = 4;
 /// A program's tile, and how far it is to the next.
 const TILE: Vec2 = vec2(116.0, 100.0);
 const STEP: f32 = 110.0;
+
+/// How high a choice with a drawing is.
+const PICTURE: f32 = 96.0;
 
 const ROWS: [usize; 3] = [4, 6, 8];
 const STEPS: [u8; 4] = [1, 2, 5, 10];
@@ -40,7 +43,6 @@ enum Over {
 
 pub struct Settings {
     pub section: Section,
-    advanced: bool,
     over: Option<Over>,
     /// It wasn't drawn yet.
     fresh: bool,
@@ -55,7 +57,7 @@ pub struct Settings {
 
 impl Settings {
     pub fn at(section: Section) -> Self {
-        Self { section, advanced: false, over: None, fresh: false, opener: None, listening: None, wrong: false, sure: false }
+        Self { section, over: None, fresh: false, opener: None, listening: None, wrong: false, sure: false }
     }
 
     pub fn listening(&self) -> bool {
@@ -85,11 +87,6 @@ fn over() -> Id {
 
 pub fn name_box() -> Id {
     Id::unique("device name")
-}
-
-/// The lines of a card from here down.
-fn lines(room: Rect, y: f32) -> impl Fn(usize) -> Rect {
-    move |at| Rect::from_min_size(pos2(room.left(), y + at as f32 * LINE_HIGH), vec2(room.width(), LINE_HIGH))
 }
 
 impl App {
@@ -128,13 +125,22 @@ impl App {
                 behind.disable();
                 behind.set_opacity(ui.opacity());
             }
-            self.sidebar(&behind, all.with_max_x(SIDE));
+            let mark = self.mark(&ctx, 28.0);
+            self.sidebar(&behind, all.with_max_x(SIDE), &mark);
             let Some(section) = self.settings.as_ref().map(|s| s.section) else { return };
             let gone = motion::run(&ctx, turned(), motion::SMOOTH).map_or(1.0, |at| motion::ease(at / motion::SMOOTH));
             let room = Rect::from_min_max(pos2(SIDE, 0.0), all.max);
             let mut page = part(&behind, room);
             page.multiply_opacity(gone);
-            let inner = room.shrink2(vec2(EDGE, 18.0));
+            let inner = Rect::from_min_max(pos2(room.left() + EDGE, TOP), pos2(room.right() - EDGE, room.bottom() - 18.0));
+            let title = match section {
+                Section::Devices => "Devices",
+                Section::Apps => "Apps",
+                Section::Popup => "Popup",
+                Section::General => "General",
+                Section::About => "",
+            };
+            write(page.painter(), pos2(inner.left(), TITLE), title, bold(20.0), 330.0, TEXT);
             // How things really are, without what's hidden left out.
             let mut state = self.reader.state.lock().unwrap().clone();
             self.prefs.dress(&mut state);
@@ -147,7 +153,7 @@ impl App {
             }
             let escape = ctx.input(|i| i.key_pressed(Key::Escape));
             let back = escape && self.step_back(&ctx);
-            if icon_button(&behind, pos2(all.right() - 28.0, 28.0), 30.0, Icon::Cross, "Close").clicked() || escape && !back {
+            if icon_button(&behind, pos2(all.right() - 28.0, TITLE), 30.0, Icon::Cross, "Close").clicked() || escape && !back {
                 self.close();
             }
             self.over(ui, inner, &state);
@@ -165,28 +171,29 @@ impl App {
         was
     }
 
-    fn sidebar(&mut self, ui: &egui::Ui, side: Rect) {
+    fn sidebar(&mut self, ui: &egui::Ui, side: Rect, mark: &TextureHandle) {
         let ctx = ui.ctx().clone();
         let painter = ui.painter();
         painter.rect_filled(side, 0.0, BAR);
         painter.vline(side.right() - 0.5, side.y_range(), Stroke::new(1.0, white(14)));
-        write(painter, pos2(18.0, 28.0), NAME, bold(16.0), 100.0, TEXT);
+        painter.image(mark.id(), Rect::from_center_size(pos2(33.0, TITLE), Vec2::splat(28.0)), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+        write(painter, pos2(56.0, TITLE), NAME, bold(16.0), 100.0, TEXT);
         let place = |top: f32| Rect::from_min_size(pos2(10.0, top), vec2(SIDE - 21.0, 34.0));
         let now = self.settings.as_ref().map(|s| s.section);
         let rows = [
-            (Section::Devices, 55.0, Pic::Kind(Kind::Headset), VIOLET, "Devices"),
-            (Section::Apps, 91.0, Pic::Icon(Icon::Bars), BLUE, "Apps"),
-            (Section::Popup, 127.0, Pic::Icon(Icon::Phone), ORANGE, "Popup"),
-            (Section::General, 163.0, Pic::Icon(Icon::Sliders), GREY, "General"),
-            (Section::About, 536.0, Pic::Icon(Icon::Info), GREY, "About"),
+            (Section::Devices, 61.0, Pic::Kind(Kind::Headset), "Devices"),
+            (Section::Apps, 97.0, Pic::Icon(Icon::Bars), "Apps"),
+            (Section::Popup, 133.0, Pic::Icon(Icon::Phone), "Popup"),
+            (Section::General, 169.0, Pic::Icon(Icon::Sliders), "General"),
+            (Section::About, 536.0, Pic::Icon(Icon::Info), "About"),
         ];
-        for (section, top, pic, colour, words) in rows {
+        for (section, top, pic, words) in rows {
             let rect = place(top);
             let answer = press(ui, rect, Id::unique(("section", section)), words);
             let on = motion::turn(&ctx, answer.id.with("on"), now == Some(section), motion::QUICK);
             glow(painter, rect, 9.0, 26, on.max(0.45 * near(&ctx, &answer)));
             focused(painter, rect, 9.0, &answer);
-            badge(painter, rect.left_center() + vec2(20.0, 0.0), pic, colour, 22.0);
+            sign(painter, rect.left_center() + vec2(20.0, 0.0), pic, 18.0, ICON.lerp_to_gamma(TEXT, on));
             write(painter, rect.left_center() + vec2(41.0, 0.0), words, medium(14.0), 100.0, TEXT);
             if section == Section::About {
                 notice::spot(painter, rect.right_center() - vec2(17.0, 0.0), motion::turn(&ctx, answer.id.with("spot"), self.updates.dot(), motion::QUICK));
@@ -200,30 +207,18 @@ impl App {
     }
 
     /// A line with a switch. True if it was pressed.
-    fn flip(ui: &egui::Ui, rect: Rect, icon: Icon, colour: Color32, words: &str, on: &mut bool, below: bool) -> bool {
-        let pressed = item(ui, rect, &Item { pic: Pic::Icon(icon), colour, words, tail: Tail::Switch(*on), below }).clicked();
+    fn flip(ui: &egui::Ui, rect: Rect, icon: Icon, words: &str, on: &mut bool, below: bool) -> bool {
+        let pressed = item(ui, rect, &Item { pic: Pic::Icon(icon), words, tail: Tail::Switch(*on), below }).clicked();
         *on ^= pressed;
         pressed
-    }
-
-    /// The card with the switch for what's rarely needed, and room for that many lines under it. How far it's open.
-    fn advanced(&mut self, ui: &egui::Ui, room: Rect, y: f32, many: usize) -> f32 {
-        let Some(settings) = &mut self.settings else { return 0.0 };
-        let open = motion::turn(ui.ctx(), Id::unique(("advanced", settings.section)), settings.advanced, motion::SMOOTH);
-        card(ui.painter(), Rect::from_min_size(pos2(room.left(), y), vec2(room.width(), LINE_HIGH * (1.0 + many as f32 * open))));
-        Self::flip(ui, lines(room, y)(0), Icon::Sliders, GREY, "Advanced options", &mut settings.advanced, false);
-        if settings.advanced { open } else { 0.0 }
     }
 
     // ------------------------------------------------------------ devices
 
     fn devices(&mut self, ui: &mut egui::Ui, room: Rect, state: &State) {
-        title(ui, room, "Devices");
-        let wide = (room.width() - 10.0) / 2.0;
-        let column = |right: bool, top: f32, high: f32| Rect::from_min_size(pos2(room.left() + if right { wide + 10.0 } else { 0.0 }, top), vec2(wide, high));
-        let mut y = room.top() + 45.0;
-        caption(ui, room.left(), y, "Double-click swaps");
-        y += 23.0;
+        let wide = (room.width() - GAP) / 2.0;
+        let column = |right: bool, top: f32, high: f32| Rect::from_min_size(pos2(room.left() + if right { wide + GAP } else { 0.0 }, top), vec2(wide, high));
+        let mut y = room.top();
         for side in [0, 1] {
             self.favourite(ui, column(side == 1, y, 76.0), side, state);
         }
@@ -239,15 +234,15 @@ impl App {
         if answer.clicked() {
             self.other_side();
         }
-        y += 76.0 + 16.0;
+        y += 76.0 + GAP;
 
         let lists = [state.known(false), state.known(true)];
         let most = lists.iter().map(Vec::len).max().unwrap_or(0).clamp(1, DEVICES);
         for (input, list) in lists.into_iter().enumerate() {
             let input = input == 1;
-            let area = column(input, y + 23.0, DEVICE * most as f32);
-            caption(ui, area.left(), y, if input { "Microphones" } else { "Outputs" });
-            card(ui.painter(), area);
+            let area = column(input, y + 34.0, DEVICE * most as f32);
+            card(ui.painter(), area.with_min_y(y).with_max_y(area.bottom() + 5.0));
+            write(ui.painter(), pos2(area.left() + IN, y + 19.0), if input { "Microphones" } else { "Outputs" }, bold(13.0), wide - 2.0 * IN, QUIET);
             if list.is_empty() {
                 write_mid(ui.painter(), area.center(), "None", medium(13.5), wide, QUIET);
             }
@@ -268,19 +263,24 @@ impl App {
                 self.reveal(ui.ctx(), which, area, at, DEVICE, &[id]);
             }
         }
-        y += 23.0 + DEVICE * most as f32 + 12.0;
+        y += 34.0 + DEVICE * most as f32 + 5.0 + GAP;
 
-        let row = lines(room, y);
-        card(ui.painter(), row(0));
-        if item(ui, row(0), &Item { pic: Pic::Kind(Kind::Speakers), colour: BLUE, words: "Windows sound settings", tail: Tail::More, below: false }).clicked() {
-            platform::open_page("ms-settings:sound");
-        }
-        if state.outputs.iter().chain(&state.mics).any(|o| o.sonar().is_some()) {
-            y += LINE_HIGH + 10.0;
-            let more = self.advanced(ui, room, y, 1);
-            if more > 0.0 && Self::flip(&fade(ui, more), lines(room, y)(1), Icon::Tag, VIOLET, "Show every Sonar device", &mut self.prefs.every, true) {
+        let sonar = state.outputs.iter().chain(&state.mics).any(|o| o.sonar().is_some());
+        let mut panes = Panes::new(ui, room, y);
+        let windows = |rows: &mut Rows<'_>| {
+            if rows.more(Pic::Kind(Kind::Speakers), "Windows sound settings", "") {
+                platform::open_page("ms-settings:sound");
+            }
+        };
+        if sonar {
+            panes.left("", windows);
+            let mut changed = false;
+            panes.right("", |rows| changed = rows.switch(Pic::Icon(Icon::Tag), "Show every Sonar device", &mut self.prefs.every));
+            if changed {
                 self.keep_prefs();
             }
+        } else {
+            panes.whole("", windows);
         }
     }
 
@@ -302,7 +302,7 @@ impl App {
         let there = if output.is_some() { 1.0 } else { 0.5 };
         // The button in the middle has its room on both.
         let left = rect.left() + if side == 0 { 16.0 } else { 34.0 };
-        badge(painter, pos2(left + 22.0, rect.center().y), Pic::Kind(face.kind), tone(face.kind).gamma_multiply(there), 44.0);
+        sign(painter, pos2(left + 22.0, rect.center().y), Pic::Kind(face.kind), 26.0, ICON.gamma_multiply(there));
         let wide = rect.right() - left - 58.0 - 44.0;
         write(painter, pos2(left + 57.0, rect.center().y - 9.0), &face.name, bold(15.0), wide, TEXT);
         write(painter, pos2(left + 57.0, rect.center().y + 10.5), &face.under, medium(12.5), wide, QUIET);
@@ -336,7 +336,7 @@ impl App {
             settings.opener = None;
             return;
         }
-        let wide = (room.width() - 10.0) / 2.0;
+        let wide = (room.width() - GAP) / 2.0;
         let sheet = |ui: &egui::Ui, rect: Rect| {
             // Whatever is between its parts is still on it.
             ui.interact(rect, Id::unique("on it"), Sense::CLICK | Sense::DRAG);
@@ -347,9 +347,9 @@ impl App {
         let done = match &mut what {
             Over::Favourite(side) => {
                 let all: Vec<&Output> = state.choices(false).into_iter().filter(|o| !o.off).collect();
-                let top = room.top() + 45.0 + 23.0 + 76.0 + 6.0;
+                let top = room.top() + 76.0 + 6.0;
                 let rows = all.len().clamp(1, ((room.bottom() - top) / OPTION) as usize);
-                let left = room.left() + if *side == 1 { wide + 10.0 } else { 0.0 };
+                let left = room.left() + if *side == 1 { wide + GAP } else { 0.0 };
                 let rect = Rect::from_min_size(pos2(left, top - 6.0 * (1.0 - there)), vec2(wide, 2.0 * AROUND + OPTION * rows as f32));
                 sheet(&ui, rect);
                 if all.is_empty() {
@@ -445,7 +445,7 @@ impl App {
         }
         let mut there = !one.hidden;
         let last = Rect::from_min_size(pos2(rect.left() + 2.0, rect.bottom() - LINE_HIGH - 2.0), vec2(rect.width() - 4.0, LINE_HIGH));
-        if Self::flip(ui, last, Icon::Offline, GREY, "In the list", &mut there, false) {
+        if Self::flip(ui, last, Icon::Offline, "In the list", &mut there, false) {
             changed = true;
             if there {
                 self.prefs.away.remove(&one.id);
@@ -463,8 +463,7 @@ impl App {
     // ------------------------------------------------------------ apps
 
     fn apps(&mut self, ui: &mut egui::Ui, room: Rect, state: &State) {
-        title(ui, room, "Apps");
-        let mut y = room.top() + 45.0;
+        let mut y = room.top();
         let mut all: Vec<Row> = state.apps.clone();
         for (key, (name, path)) in &self.prefs.hidden {
             if !is_silent(key) && all.iter().all(|row| row.key != *key) {
@@ -480,7 +479,7 @@ impl App {
         let area = Rect::from_min_size(pos2(room.left(), y), vec2(room.width(), STEP * high as f32 - 10.0));
         if all.is_empty() {
             card(ui.painter(), area);
-            badge(ui.painter(), area.center() - vec2(0.0, 15.0), Pic::Icon(Icon::Bars), BLUE, 36.0);
+            sign(ui.painter(), area.center() - vec2(0.0, 15.0), Pic::Icon(Icon::Bars), 26.0, ICON);
             write_mid(ui.painter(), area.center() + vec2(0.0, 23.0), "Apps appear here once they play", medium(13.5), 300.0, QUIET);
         }
         let many = all.len().div_ceil(ACROSS) as f32 * STEP - 10.0;
@@ -505,67 +504,71 @@ impl App {
             }
             self.reveal(ui.ctx(), 0, area, line, STEP, &[id]);
         }
-        y = area.bottom() + 16.0;
-        let row = lines(room, y);
-        card(ui.painter(), row(0).union(row(2)));
-        if item(ui, row(0), &Item { pic: Pic::Kind(Kind::Headset), colour: VIOLET, words: "An output for each app", tail: Tail::Switch(self.prefs.own), below: false }).clicked() {
-            self.prefs.own ^= true;
+        let mut panes = Panes::new(ui, room, area.bottom() + GAP);
+        let mut changed = false;
+        panes.left("Quiet apps", |rows| {
+            let on = QUIET_FOR.iter().position(|s| *s == self.prefs.stays);
+            if let Some(at) = rows.choose(Pic::Icon(Icon::Clock), "Stay in the popup for", &["1 min", "5 min", "30 min", "2 hours"], on) {
+                (self.prefs.stays, changed) = (QUIET_FOR[at], true);
+            }
+        });
+        panes.right("Outputs", |rows| {
+            let told = self.prefs.own.then_some(("Right-click an app in the popup", QUIET));
+            if rows.line(Pic::Kind(Kind::Headset), "An output for each app", told, End::Switch(self.prefs.own)).0.clicked() {
+                (self.prefs.own, changed) = (!self.prefs.own, true);
+            }
+            if rows.more(Pic::Icon(Icon::Windows), "Windows volume mixer", "") {
+                platform::open_page("ms-settings:apps-volume");
+            }
+        });
+        panes.level();
+        if changed {
             self.keep_prefs();
-        }
-        let told = motion::turn(ui.ctx(), Id::unique("own told"), self.prefs.own, motion::QUICK);
-        if told > 0.0 {
-            write_to(ui.painter(), row(0).right_center() - vec2(62.0, 0.0), "Right-click an app in the popup", medium(12.5), 260.0, QUIET.gamma_multiply(told));
-        }
-        let on = QUIET_FOR.iter().position(|s| *s == self.prefs.stays);
-        if let Some(at) = choice_item(ui, row(1), (Pic::Icon(Icon::Clock), ORANGE), "Keep quiet apps for", &["1 min", "5 min", "30 min", "2 hours"], on, true) {
-            self.prefs.stays = QUIET_FOR[at];
-            self.keep_prefs();
-        }
-        if item(ui, row(2), &Item { pic: Pic::Icon(Icon::Windows), colour: BLUE, words: "Windows volume mixer", tail: Tail::More, below: true }).clicked() {
-            platform::open_page("ms-settings:apps-volume");
         }
     }
 
     // ------------------------------------------------------------ the popup
 
     fn popup(&mut self, ui: &egui::Ui, room: Rect) {
-        title(ui, room, "Popup");
-        let mut y = room.top() + 45.0;
-        let tile_at = |at: usize| Rect::from_min_size(pos2(room.left() + at as f32 * (TILE.x + 10.0), y + 23.0), vec2(TILE.x, 112.0));
-        caption(ui, tile_at(0).left(), y, "App names");
-        caption(ui, tile_at(2).left(), y, "Apps in view");
         let mut changed = false;
-        for (at, always) in [false, true].into_iter().enumerate() {
-            let (pressed, on) = tile(ui, tile_at(at), if always { "Always" } else { "On hover" }, self.prefs.names == always);
-            small_popup(ui.painter(), tile_at(at), 3, always, on);
-            if pressed {
-                (self.prefs.names, changed) = (always, true);
+        let mut panes = Panes::new(ui, room, room.top());
+        panes.left("App names", |rows| {
+            let place = across(rows.room(PICTURE + 8.0), 2);
+            for (at, always) in [false, true].into_iter().enumerate() {
+                let rect = place(at).with_max_y(place(at).top() + PICTURE);
+                let (pressed, on) = picture(ui, rect, if always { "Always" } else { "On hover" }, self.prefs.names == always);
+                small_popup(ui.painter(), rect, 3, always, on);
+                if pressed {
+                    (self.prefs.names, changed) = (always, true);
+                }
             }
-        }
-        for (at, rows) in ROWS.into_iter().enumerate() {
-            let (pressed, on) = tile(ui, tile_at(at + 2), &rows.to_string(), self.prefs.rows == rows);
-            small_popup(ui.painter(), tile_at(at + 2), rows, false, on);
-            if pressed {
-                (self.prefs.rows, changed) = (rows, true);
+        });
+        panes.right("Apps in view", |rows| {
+            let place = across(rows.room(PICTURE + 8.0), ROWS.len());
+            for (at, many) in ROWS.into_iter().enumerate() {
+                let rect = place(at).with_max_y(place(at).top() + PICTURE);
+                let (pressed, on) = picture(ui, rect, &many.to_string(), self.prefs.rows == many);
+                small_popup(ui.painter(), rect, many, false, on);
+                if pressed {
+                    (self.prefs.rows, changed) = (many, true);
+                }
             }
-        }
-        y += 23.0 + 112.0 + 16.0;
-        let row = lines(room, y);
-        card(ui.painter(), row(0).union(row(3)));
-        changed |= Self::flip(ui, row(0), Icon::Sort, VIOLET, "All sound on top", &mut self.prefs.whole, false);
-        changed |= Self::flip(ui, row(1), Icon::Bars, LEAF, "Show loudness", &mut self.prefs.loud, true);
-        changed |= Self::flip(ui, row(2), Icon::Name, PINK, "Show numbers", &mut self.prefs.numbers, true);
-        let on = STEPS.iter().position(|s| *s == self.prefs.step);
-        if let Some(at) = choice_item(ui, row(3), (Pic::Icon(Icon::Again), ORANGE), "Scroll wheel step", &["1", "2", "5", "10"], on, true) {
-            (self.prefs.step, changed) = (STEPS[at], true);
-        }
-        y = row(3).bottom() + 10.0;
-        let more = self.advanced(ui, room, y, 2);
-        if more > 0.0 {
-            let (part, row) = (&fade(ui, more), lines(room, y));
-            changed |= Self::flip(part, row(1), Icon::Cross, BLUE, "Close after choosing", &mut self.prefs.close_after, true);
-            changed |= Self::flip(part, row(2), Icon::Right, VIOLET, "Animations", &mut self.prefs.moving, true);
-        }
+        });
+        panes.level();
+        panes.left("Shows", |rows| {
+            changed |= rows.switch(Pic::Icon(Icon::Sort), "All sound on top", &mut self.prefs.whole);
+            changed |= rows.switch(Pic::Icon(Icon::Bars), "Show loudness", &mut self.prefs.loud);
+            changed |= rows.switch(Pic::Icon(Icon::Name), "Show numbers", &mut self.prefs.numbers);
+        });
+        panes.right("Feel", |rows| {
+            let on = STEPS.iter().position(|s| *s == self.prefs.step);
+            if let Some(at) = rows.choose(Pic::Icon(Icon::Again), "Scroll wheel step", &["1", "2", "5", "10"], on) {
+                (self.prefs.step, changed) = (STEPS[at], true);
+            }
+            changed |= rows.switch(Pic::Icon(Icon::Cross), "Close after choosing", &mut self.prefs.close_after);
+            changed |= rows.switch(Pic::Icon(Icon::Right), "Animations", &mut self.prefs.moving);
+        });
+        panes.level();
         if changed {
             self.keep_prefs();
         }
@@ -574,52 +577,46 @@ impl App {
     // ------------------------------------------------------------ general
 
     fn general(&mut self, ui: &egui::Ui, room: Rect) {
-        title(ui, room, "General");
-        let mut y = room.top() + 45.0;
-        let row = lines(room, y);
-        card(ui.painter(), row(0).union(row(2)));
-        let words = if self.problem { "Windows refused that" } else { "Start with Windows" };
-        if item(ui, row(0), &Item { pic: Pic::Icon(Icon::Windows), colour: BLUE, words, tail: Tail::Switch(self.along), below: false }).clicked() {
-            if cfg!(feature = "pretend") {
-                self.along = !self.along;
-            } else {
-                self.problem = platform::set_starts_with_windows(!self.along).is_err();
-                self.along = platform::starts_with_windows();
+        let mut panes = Panes::new(ui, room, room.top());
+        panes.left(NAME, |rows| {
+            let refused = self.problem.then_some(("Windows refused that", WARM));
+            if rows.line(Pic::Icon(Icon::Windows), "Start with Windows", refused, End::Switch(self.along)).0.clicked() {
+                if cfg!(feature = "pretend") {
+                    self.along = !self.along;
+                } else {
+                    self.problem = platform::set_starts_with_windows(!self.along).is_err();
+                    self.along = platform::starts_with_windows();
+                }
             }
-        }
-        if Self::flip(ui, row(1), Icon::Swap, ORANGE, "Double-click the icon to swap", &mut self.prefs.swap, true) {
-            self.keep_prefs();
-        }
-        if let Some(at) = choice_item(ui, row(2), (Pic::Kind(Kind::Speakers), PINK), "Sounds", &["Off", "Quiet", "Normal"], Some(self.prefs.sounds.into()), true) {
-            self.prefs.sounds = at as u8;
-            self.keep_prefs();
-            // To hear what was chosen.
-            self.ring(Chime::Swap, Duration::ZERO);
-        }
-        y = row(2).bottom() + 16.0;
-        caption(ui, room.left(), y, "Shortcuts");
-        y += 23.0;
-        let row = lines(room, y);
-        card(ui.painter(), row(0).union(row(2)));
-        self.shortcut(ui, row(0), 0, Pic::Icon(Icon::Grid), VIOLET, "Open Mixer");
-        self.shortcut(ui, row(1), 1, Pic::Icon(Icon::Swap), ORANGE, "Swap output");
-        self.shortcut(ui, row(2), 2, Pic::Kind(Kind::Mic), LEAF, "Mute microphone");
-        y = row(2).bottom() + 10.0;
-        let more = self.advanced(ui, room, y, 2);
-        if more > 0.0 {
-            let (part, row) = (&fade(ui, more), lines(room, y));
-            if Self::flip(part, row(1), Icon::Phone, LEAF, "Move calls along with the output", &mut self.prefs.calls_along, true) {
+            if let Some(at) = rows.choose(Pic::Kind(Kind::Speakers), "Sounds", &["Off", "Quiet", "Normal"], Some(self.prefs.sounds.into())) {
+                self.prefs.sounds = at as u8;
+                self.keep_prefs();
+                // To hear what was chosen.
+                self.ring(Chime::Swap, Duration::ZERO);
+            }
+        });
+        panes.right("Shortcuts", |rows| {
+            self.shortcut(rows, 0, Pic::Icon(Icon::Grid), "Open Mixer");
+            self.shortcut(rows, 1, Pic::Icon(Icon::Swap), "Swap output");
+            self.shortcut(rows, 2, Pic::Kind(Kind::Mic), "Mute microphone");
+        });
+        panes.left("Swapping", |rows| {
+            let mut changed = rows.switch(Pic::Icon(Icon::Swap), "Double-click the icon to swap", &mut self.prefs.swap);
+            changed |= rows.switch(Pic::Icon(Icon::Phone), "Move calls too", &mut self.prefs.calls_along);
+            if changed {
                 self.keep_prefs();
             }
+        });
+        panes.right("", |rows| {
             let sure = self.settings.as_ref().is_some_and(|s| s.sure);
-            let tail = if sure { Tail::Value("Press again") } else { Tail::Nothing };
-            let pressed = item(part, row(2), &Item { pic: Pic::Icon(Icon::Again), colour: RED, words: "Reset settings", tail, below: true }).clicked();
+            let end = if sure { End::Says("Press again") } else { End::More("") };
+            let pressed = rows.line(Pic::Icon(Icon::Again), "Reset settings", None, end).0.clicked();
             if pressed && sure {
                 self.reset();
             } else if pressed && let Some(settings) = &mut self.settings {
                 settings.sure = true;
             }
-        }
+        });
     }
 
     /// Everything as it was at first, but for whether it starts with Windows.
@@ -639,25 +636,35 @@ impl App {
     }
 
     /// Keys that do something from anywhere. Pressing it listens for others.
-    fn shortcut(&mut self, ui: &egui::Ui, rect: Rect, which: usize, pic: Pic, colour: Color32, words: &str) {
+    fn shortcut(&mut self, rows: &mut Rows<'_>, which: usize, pic: Pic, words: &str) {
+        let ui = rows.ui();
         let ctx = ui.ctx();
         let Some((listening, wrong)) = self.settings.as_ref().map(|s| (s.listening == Some(which), s.wrong)) else { return };
         let set = self.prefs.keys[which];
-        let (says, ink) = match set {
-            _ if listening && wrong => ("Hold two of Ctrl, Alt and Shift".into(), WARM),
-            _ if listening => ("Press the keys".into(), TEXT),
-            Some((held, key)) if self.taken[which] => (format!("{} is taken", keys::says(held, key)), WARM),
-            Some((held, key)) => (keys::says(held, key), TEXT),
-            None => ("Off".into(), QUIET),
+        let taken = !listening && set.is_some() && self.taken[which];
+        let keys = set.map(|(held, key)| keys::says(held, key)).unwrap_or_default();
+        let (says, under) = match set {
+            _ if listening && wrong => ("Press the keys".to_owned(), Some("Hold two of Ctrl, Alt and Shift")),
+            _ if listening => ("Press the keys".into(), None),
+            Some(_) if taken => (format!("{keys} is taken"), Some("Another app has these keys")),
+            Some(_) => (keys.clone(), None),
+            None => ("Off".into(), None),
         };
-        let tail = if listening || set.is_some() { Tail::Own(&says) } else { Tail::Value(&says) };
-        let pressed = item(ui, rect, &Item { pic, colour, words, tail, below: which > 0 }).clicked();
-        let right = rect.right_center() - vec2(13.0, 0.0);
+        const CROSS: f32 = 24.0;
+        let end = if listening {
+            End::Own(under.unwrap_or(&says), layout(ui.painter(), &says, bold(12.5), 300.0, TEXT).size().x + 22.0)
+        } else if set.is_some() {
+            End::Own(&says, keys_width(ui.painter(), &keys) + CROSS)
+        } else {
+            End::Says(&says)
+        };
+        let (answer, rect) = rows.line(pic, words, under.map(|under| (under, WARM)), end);
+        let right = rect.right_center() - vec2(IN - 1.0, 0.0);
         if listening {
-            let wide = layout(ui.painter(), &says, bold(12.5), 300.0, ink).size().x + 22.0;
-            let pill = Rect::from_min_max(right - vec2(wide, 14.0), right + vec2(0.0, 14.0));
+            let wide = layout(ui.painter(), &says, bold(12.5), 300.0, TEXT).size().x + 22.0;
+            let pill = Rect::from_min_max(right - vec2(wide, 13.0), right + vec2(0.0, 13.0));
             ui.painter().rect(pill, round(8.0), BLUE.gamma_multiply(0.22), Stroke::new(1.0, BLUE), StrokeKind::Inside);
-            write_mid(ui.painter(), pill.center(), &says, bold(12.5), wide, ink);
+            write_mid(ui.painter(), pill.center(), &says, bold(12.5), wide, TEXT);
             match heard(ctx) {
                 Some((held, key)) if keys::allowed(held, key) => {
                     // No two do the same.
@@ -675,13 +682,13 @@ impl App {
                 None => {}
             }
         } else if set.is_some() {
-            write_to(ui.painter(), right - vec2(28.0, 0.0), &says, medium(13.5), 260.0, ink);
-            if icon_button(ui, right - vec2(9.0, 0.0), 26.0, Icon::Cross, &format!("No shortcut: {words}")).clicked() {
+            panes::keys(ui.painter(), right - vec2(CROSS, 0.0), &keys, if taken { WARM } else { TEXT });
+            if icon_button(ui, right - vec2(8.0, 0.0), 24.0, Icon::Cross, &format!("No shortcut: {words}")).clicked() {
                 self.prefs.keys[which] = None;
                 return self.keep_prefs();
             }
         }
-        if pressed {
+        if answer.clicked() {
             self.listen(ctx, if listening { None } else { Some(which) });
         }
     }
@@ -698,7 +705,7 @@ impl App {
 
     fn about(&mut self, ui: &egui::Ui, room: Rect, state: &State) {
         let painter = ui.painter();
-        let middle = pos2(room.center().x, room.top() + 118.0);
+        let middle = pos2(room.center().x, room.top() + 70.0);
         let mark = self.mark(ui.ctx(), 88.0);
         painter.image(mark.id(), Rect::from_center_size(middle, Vec2::splat(88.0)), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
         // Its lower half is as dark as the page.
@@ -707,26 +714,26 @@ impl App {
         write_mid(painter, middle + vec2(0.0, 96.0), &format!("Version {VERSION}"), medium(13.0), 200.0, QUIET);
         let there = |all: Vec<&Output>| all.iter().filter(|o| !o.off).count();
         let tiles = [
-            (Pic::Kind(Kind::Headset), VIOLET, there(state.known(false)), "Outputs"),
-            (Pic::Kind(Kind::Mic), LEAF, there(state.known(true)), "Microphones"),
-            (Pic::Icon(Icon::Bars), BLUE, state.apps.iter().filter(|app| app.playing).count(), "Playing now"),
+            (Pic::Kind(Kind::Headset), there(state.known(false)), "Outputs"),
+            (Pic::Kind(Kind::Mic), there(state.known(true)), "Microphones"),
+            (Pic::Icon(Icon::Bars), state.apps.iter().filter(|app| app.playing).count(), "Playing now"),
         ];
         let (top, wide) = (middle.y + 130.0, 132.0);
         let left = room.center().x - (3.0 * wide + 20.0) / 2.0;
         if notice::has_card(&self.updates) {
             notice::card(ui, Rect::from_min_size(pos2(left, top), vec2(3.0 * wide + 20.0, 104.0)), &self.updates, NAME);
         } else {
-            for (at, (pic, colour, number, words)) in tiles.into_iter().enumerate() {
+            for (at, (pic, number, words)) in tiles.into_iter().enumerate() {
                 let rect = Rect::from_min_size(pos2(left + at as f32 * (wide + 10.0), top), vec2(wide, 104.0));
                 card(painter, rect);
-                badge(painter, rect.min + vec2(27.0, 27.0), pic, colour, 26.0);
+                sign(painter, rect.min + vec2(27.0, 27.0), pic, 18.0, ICON);
                 write(painter, rect.min + vec2(14.0, 62.0), &number.to_string(), bold(17.0), wide - 28.0, TEXT);
                 write(painter, rect.min + vec2(14.0, 83.0), words, medium(12.5), wide - 28.0, QUIET);
             }
         }
         let rect = Rect::from_min_size(pos2(left, top + 114.0), vec2(3.0 * wide + 20.0, LINE_HIGH));
         card(painter, rect);
-        if item(ui, rect, &Item { pic: Pic::Icon(Icon::Folder), colour: BLUE, words: "Files", tail: Tail::More, below: false }).clicked()
+        if item(ui, rect, &Item { pic: Pic::Icon(Icon::Folder), words: "Files", tail: Tail::More, below: false }).clicked()
             && let Some(folder) = self.reader.file.parent()
         {
             platform::show_folder(folder);
@@ -765,7 +772,7 @@ fn device(ui: &egui::Ui, rect: Rect, id: Id, face: &Face, input: bool, one: &Out
     focused(painter, rect.shrink(4.0), 9.0, &answer);
     let there = if one.hidden || one.off { 0.45 } else { 1.0 };
     let kind = if input && face.kind != Kind::Headset { Kind::Mic } else { face.kind };
-    badge(painter, rect.left_center() + vec2(25.0, 0.0), Pic::Kind(kind), tone(face.kind).gamma_multiply(there), 26.0);
+    sign(painter, rect.left_center() + vec2(25.0, 0.0), Pic::Kind(kind), 18.0, ICON.gamma_multiply(there));
     let end = rect.right_center() - vec2(13.0, 0.0);
     draw(painter, end - vec2(6.0, 0.0), if one.hidden { Icon::Offline } else { Icon::Pen }, 13.0, 1.6, QUIET.gamma_multiply(0.55 + 0.45 * lit));
     let start = rect.left() + 50.0;
@@ -804,7 +811,7 @@ fn app_tile(ui: &egui::Ui, rect: Rect, id: Id, row: &Row, logo: Option<&TextureH
 fn small_popup(painter: &Painter, tile: Rect, rows: usize, names: bool, on: f32) {
     let each = if rows == 3 { 13.0 } else { 6.0 };
     let size = vec2(52.0, 8.0 + each * rows as f32);
-    let sheet = Rect::from_center_size(pos2(tile.center().x, tile.top() + 43.0), size);
+    let sheet = Rect::from_center_size(pos2(tile.center().x, tile.top() + 38.0), size);
     painter.rect(sheet, round(6.0), Color32::from_black_alpha(80), Stroke::new(1.0, white(28)), StrokeKind::Inside);
     let blue = white(76).lerp_to_gamma(LINE, on);
     for at in 0..rows {

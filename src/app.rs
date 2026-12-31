@@ -25,6 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod panes;
 mod parts;
 #[cfg(test)]
 mod pictures;
@@ -726,7 +727,7 @@ impl App {
                     if state.refused {
                         // Its tile is right under the logos.
                         let row = Rect::from_min_max(sheet.left_bottom() + vec2(12.0, -MARGIN - OPTION), sheet.right_bottom() - vec2(12.0, MARGIN));
-                        if option(ui, row, "refused", "Windows wouldn’t switch", AMBER, Tile::Alert) {
+                        if option(ui, row, "refused", "Windows wouldn’t switch", Tile::Alert) {
                             platform::open_page("ms-settings:sound");
                             self.close();
                         }
@@ -975,11 +976,11 @@ impl App {
                 let id = one.map(|one| one.id.clone());
                 let pressed = match one {
                     Some(one) => choice(ui, rect, &key, &state.face(one), false, app.own == id, one.off),
-                    // Its drawing is that of where the rest goes, without the colour.
+                    // Its drawing is that of where the rest goes.
                     None => {
                         let rest = state.chosen().map(|one| state.face(one));
                         let face = Face { kind: rest.as_ref().map_or(Kind::Speakers, |rest| rest.kind), name: "Same as the rest".into(), under: rest.map_or(String::new(), |rest| rest.name) };
-                        choice_of(ui, rect, &key, &face, false, app.own.is_none(), false, Some(parts::GREY))
+                        choice(ui, rect, &key, &face, false, app.own.is_none(), false)
                     }
                 };
                 // As with the list under the buttons.
@@ -1049,22 +1050,22 @@ impl App {
         let first = usize::from(offer.is_some());
         let row = |at: usize| Rect::from_min_size(sheet.min + vec2(MARGIN, MARGIN + at as f32 * OPTION), vec2(WIDTH - 2.0 * MARGIN, OPTION));
         if let Some(words) = offer
-            && option(ui, row(0), "update", &words, BLUE, Tile::Get)
+            && option(ui, row(0), "update", &words, Tile::Get)
         {
             self.updates.get();
             platform::left_menu();
             self.turn_to(&ui.ctx().clone(), Page::News);
             return;
         }
-        if option(ui, row(first), "settings", "Settings", VIOLET, Tile::Sliders) {
+        if option(ui, row(first), "settings", "Settings", Tile::Sliders) {
             self.open_settings(&ui.ctx().clone(), settings::Section::Devices);
             return;
         }
-        if option(ui, row(first + 1), "windows", "Windows sound settings", BLUE, Tile::Windows) {
+        if option(ui, row(first + 1), "windows", "Windows sound settings", Tile::Windows) {
             platform::open_page("ms-settings:sound");
             self.close();
         }
-        if option(ui, row(first + 2), "quit", &format!("Quit {NAME}"), RED, Tile::Power) {
+        if option(ui, row(first + 2), "quit", &format!("Quit {NAME}"), Tile::Power) {
             self.window.hide();
             self.keep_place();
             platform::leave();
@@ -1185,16 +1186,6 @@ fn shrunk(picture: &image::RgbaImage, size: u32) -> image::RgbaImage {
     })
 }
 
-fn tone(kind: Kind) -> Color32 {
-    match kind {
-        Kind::Headset => VIOLET,
-        Kind::Speakers => ORANGE,
-        Kind::Screen => BLUE,
-        Kind::Earbuds => GREEN,
-        Kind::Mic => LEAF,
-    }
-}
-
 /// One of the line drawings, `size` high.
 fn sketch(painter: &Painter, at: Pos2, kind: Kind, size: f32, width: f32, ink: Color32) {
     // The speaker is lower than the others, and looked smaller beside them.
@@ -1280,12 +1271,6 @@ fn top_button(ui: &egui::Ui, rect: Rect, input: bool, face: Option<Face>, muted:
 
 /// A row of the list under the buttons.
 fn choice(ui: &egui::Ui, rect: Rect, key: &str, face: &Face, input: bool, on: bool, off: bool) -> bool {
-    choice_of(ui, rect, key, face, input, on, off, None)
-}
-
-/// The same with another colour for its tile.
-#[allow(clippy::too_many_arguments)]
-fn choice_of(ui: &egui::Ui, rect: Rect, key: &str, face: &Face, input: bool, on: bool, off: bool, colour: Option<Color32>) -> bool {
     let id = Id::unique(("choice", key));
     let answer = ui.interact(rect, id, Sense::click());
     answer.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, format!("{} {}", face.name, face.under)));
@@ -1307,8 +1292,7 @@ fn choice_of(ui: &egui::Ui, rect: Rect, key: &str, face: &Face, input: bool, on:
     let there = if off { 0.45 } else { 1.0 };
     let square = Rect::from_center_size(rect.left_center() + vec2(19.0, 0.0), Vec2::splat(25.0));
     let kind = face.kind;
-    painter.rect_filled(square, CornerRadius::same(7), colour.unwrap_or_else(|| tone(kind)).gamma_multiply(there));
-    sketch(painter, square.center(), if input && kind != Kind::Headset { Kind::Mic } else { kind }, 15.0, 1.6, Color32::WHITE.gamma_multiply(there));
+    sketch(painter, square.center(), if input && kind != Kind::Headset { Kind::Mic } else { kind }, 18.0, 1.6, parts::ICON.lerp_to_gamma(TEXT, lit).gamma_multiply(there));
     // The tick has its place only where it is, so that the rest has more room.
     let end = rect.right() - 10.0 - 21.0 * lit;
     let start = square.right() + 10.0;
@@ -1423,8 +1407,7 @@ fn line(ui: &egui::Ui, rect: Rect, row: &Line, face: Mark, feel: Feel) -> Option
             letter(painter, logo, row.key, row.name, shine);
         }
         Mark::Drawing(kind) => {
-            painter.rect_filled(logo, CornerRadius::same(7), tone(kind).gamma_multiply(shine));
-            sketch(painter, logo.center(), kind, 14.5 * (1.0 - 0.1 * pressed), 1.6, Color32::WHITE.gamma_multiply(shine));
+            sketch(painter, logo.center(), kind, 18.0 * (1.0 - 0.1 * pressed), 1.6, parts::ICON.gamma_multiply(shine));
         }
     }
 
@@ -1521,7 +1504,7 @@ fn own_mark(ui: &egui::Ui, id: Id, middle: Pos2, row: &Line, shine: f32) {
     if there > 0.0 && let Some(kind) = kind {
         let square = Rect::from_center_size(middle, Vec2::splat(BADGE * there));
         painter.rect_filled(square.expand(2.0 * there), CornerRadius::same((6.0 * there) as u8), look::PANEL);
-        painter.rect_filled(square, CornerRadius::same((4.0 * there) as u8), look::PANEL.lerp_to_gamma(tone(kind), shine));
+        painter.rect_filled(square, CornerRadius::same((4.0 * there) as u8), look::PANEL.lerp_to_gamma(parts::GREY, shine));
         sketch(painter, middle, kind, 9.0 * there, 1.2, Color32::WHITE.gamma_multiply(shine * there));
     }
     if late > 0.0 {
@@ -1636,7 +1619,7 @@ fn chip(ui: &egui::Ui, rect: Rect, kind: Kind, on: bool) -> bool {
     }
     if lit > 0.0 {
         let grown = Rect::from_center_size(rect.center(), rect.size() * (0.86 + 0.14 * lit));
-        painter.rect_filled(grown, CornerRadius::same(10), tone(kind).gamma_multiply(lit));
+        painter.rect_filled(grown, CornerRadius::same(10), BLUE.gamma_multiply(lit));
     }
     sketch(painter, rect.center(), kind, 19.0, 1.9, QUIET.lerp_to_gamma(Color32::WHITE, lit));
     answer.clicked()
@@ -1651,8 +1634,8 @@ enum Tile {
     Get,
 }
 
-/// A row of the menu: a coloured tile with a drawing, and words.
-fn option(ui: &egui::Ui, rect: Rect, key: &str, words: &str, colour: Color32, tile: Tile) -> bool {
+/// A row of the menu: a drawing, and words.
+fn option(ui: &egui::Ui, rect: Rect, key: &str, words: &str, tile: Tile) -> bool {
     let id = Id::unique(("option", key));
     let answer = ui.interact(rect, id, Sense::click());
     answer.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, words));
@@ -1667,8 +1650,8 @@ fn option(ui: &egui::Ui, rect: Rect, key: &str, words: &str, colour: Color32, ti
         painter.rect_filled(grown, CornerRadius::same(10), white(16).gamma_multiply(lit));
     }
     let square = Rect::from_center_size(rect.left_center() + vec2(6.0 + 13.0, 0.0), Vec2::splat(26.0));
-    let (middle, ink) = (square.center(), Color32::WHITE);
-    painter.rect_filled(square, CornerRadius::same(7), colour);
+    // Only trouble has a colour.
+    let (middle, ink) = (square.center(), if matches!(tile, Tile::Alert) { AMBER } else { QUIET });
     match tile {
         Tile::Windows => {
             for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
