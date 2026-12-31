@@ -42,6 +42,25 @@ jobs:
       - name: Collect
         shell: bash
         run: mkdir out && cp target/release/mixer.exe out/Mixer.exe && cp LICENSE THIRD-PARTY.txt out/
+      # New and unsigned programs are sometimes taken for something bad. Better to hear it here than from someone who wants to use it.
+      - name: Ask Microsoft Defender about it
+        shell: powershell
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Continue'
+          'C:\', 'D:\' | ForEach-Object { Remove-MpPreference -ExclusionPath $_ }
+          Set-MpPreference -DisableRealtimeMonitoring $false; Set-MpPreference -MAPSReporting Advanced; Set-MpPreference -SubmitSamplesConsent SendSafeSamples; Set-MpPreference -CloudBlockLevel High
+          $tool = (Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1).FullName
+          if (-not $tool) { $tool = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" }
+          & $tool -SignatureUpdate -MMPC | Select-Object -Last 2
+          # The harmless file that every scanner has to find. Without that, a no says nothing.
+          [IO.File]::WriteAllText("$PWD\known.com", 'X5O!P%@AP[4\PZX54(P^)7CC)7}$' + 'EICAR-STANDARD-ANTIVIRUS-' + 'TEST-FILE!$H+H*')
+          & $tool -Scan -ScanType 3 -File "$PWD\known.com" -DisableRemediation | Out-Null
+          if ($LASTEXITCODE -ne 2) { throw "Defender isn't looking ($LASTEXITCODE)" }
+          & $tool -Scan -ScanType 3 -File "$PWD\out\Mixer.exe" -DisableRemediation
+          if ($LASTEXITCODE -ne 0) { throw "Defender has something against it ($LASTEXITCODE)" }
+          Get-MpComputerStatus | Format-List AMEngineVersion, AntivirusSignatureVersion
+          exit 0
       - uses: actions/upload-artifact@v4
         with:
           name: Mixer
