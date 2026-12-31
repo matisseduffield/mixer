@@ -17,12 +17,16 @@ pub enum Pic {
     Kind(Kind),
 }
 
-/// A drawing on a coloured tile.
-pub fn badge(painter: &Painter, middle: Pos2, pic: Pic, colour: Color32, size: f32) {
-    painter.rect_filled(Rect::from_center_size(middle, Vec2::splat(size)), round(size * 0.27), colour);
+/// What stands in front of a row of the settings: a drawing without a tile.
+pub type Sign = Pic;
+
+/// The one colour of every icon. Only logos have their own, and what says how something is.
+pub const ICON: Color32 = QUIET;
+
+pub fn sign(painter: &Painter, middle: Pos2, pic: Pic, size: f32, ink: Color32) {
     match pic {
-        Pic::Icon(icon) => draw(painter, middle, icon, size * 0.62, 1.7, Color32::WHITE),
-        Pic::Kind(kind) => sketch(painter, middle, kind, size * 0.58, size * 0.062, Color32::WHITE),
+        Pic::Icon(icon) => draw(painter, middle, icon, size, 1.5, ink),
+        Pic::Kind(kind) => sketch(painter, middle, kind, size * 0.94, size * 0.094, ink),
     }
 }
 
@@ -172,31 +176,25 @@ pub fn fade(ui: &egui::Ui, there: f32) -> egui::Ui {
 }
 
 /// What's at the right of a line on a card.
-pub enum Tail<'a> {
-    Value(&'a str),
+pub enum Tail {
     Switch(bool),
     More,
-    /// Whoever asked for the line draws it. This is what it says.
-    Own(&'a str),
-    Nothing,
 }
 
 pub struct Item<'a> {
     pub pic: Pic,
-    pub colour: Color32,
     pub words: &'a str,
-    pub tail: Tail<'a>,
+    pub tail: Tail,
     /// Whether there's one above it on the same card.
     pub below: bool,
 }
 
-/// One line of a card, with a coloured drawing in front.
+/// One line of a card, with a drawing in front.
 pub fn item(ui: &egui::Ui, rect: Rect, item: &Item<'_>) -> Response {
     let answer = ui.interact(rect, Id::unique(("item", item.words)), Sense::click());
     answer.widget_info(|| match item.tail {
         Tail::Switch(on) => egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, item.words),
-        Tail::Value(value) | Tail::Own(value) => egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}: {value}", item.words)),
-        Tail::More | Tail::Nothing => egui::WidgetInfo::labeled(egui::Role::Button, true, item.words),
+        Tail::More => egui::WidgetInfo::labeled(egui::Role::Button, true, item.words),
     });
     let (ctx, painter) = (ui.ctx(), ui.painter());
     if item.below {
@@ -205,74 +203,18 @@ pub fn item(ui: &egui::Ui, rect: Rect, item: &Item<'_>) -> Response {
     let lit = near(ctx, &answer);
     glow(painter, rect.shrink(4.0), 9.0, 12, lit);
     focused(painter, rect.shrink(4.0), 9.0, &answer);
-    badge(painter, rect.left_center() + vec2(25.0, 0.0), item.pic, item.colour, 26.0);
+    sign(painter, rect.left_center() + vec2(25.0, 0.0), item.pic, 18.0, ICON);
     write(painter, rect.left_center() + vec2(50.0, 0.0), item.words, medium(14.0), rect.width() * 0.6, TEXT);
     let end = rect.right_center() - vec2(13.0, 0.0);
     match item.tail {
-        Tail::Value(value) => drop(write_to(painter, end, value, medium(13.5), rect.width() * 0.55, QUIET.lerp_to_gamma(TEXT, lit))),
         Tail::Switch(on) => toggle(ui, end - vec2(17.0, 0.0), answer.id, on),
         Tail::More => draw(painter, end - vec2(5.0, 0.0), Icon::Right, 14.0, 1.6, QUIET.lerp_to_gamma(TEXT, lit)),
-        Tail::Own(_) | Tail::Nothing => {}
     }
     answer
 }
 
 pub fn card(painter: &Painter, rect: Rect) {
     painter.rect_filled(rect, round(13.0), CARD);
-}
-
-/// A few words next to each other, one of which counts. Gives back what was pressed.
-fn segments(ui: &egui::Ui, end: Pos2, name: &str, words: &[&str], on: Option<usize>) -> Option<usize> {
-    let sizes: Vec<f32> = words.iter().map(|w| layout(ui.painter(), w, bold(12.5), 200.0, TEXT).size().x.ceil() + 22.0).collect();
-    let all = Rect::from_min_max(pos2(end.x - sizes.iter().sum::<f32>() - 6.0, end.y - 15.0), pos2(end.x, end.y + 15.0));
-    ui.painter().rect_filled(all, round(9.0), Color32::from_black_alpha(90));
-    let (mut left, mut pressed) = (all.left() + 3.0, None);
-    for (at, (word, wide)) in words.iter().zip(sizes).enumerate() {
-        let rect = Rect::from_min_size(pos2(left, all.top() + 3.0), vec2(wide, 24.0));
-        left += wide;
-        let answer = ui.interact(rect, Id::unique((name, at)), Sense::click());
-        answer.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on == Some(at), format!("{name} {word}")));
-        let there = motion::turn(ui.ctx(), answer.id.with("on"), on == Some(at), motion::QUICK);
-        if there > 0.0 {
-            let grown = Rect::from_center_size(rect.center(), rect.size() * (0.8 + 0.2 * there));
-            ui.painter().rect_filled(grown, round(7.0), Color32::from_rgb(0x4A, 0x50, 0x54).gamma_multiply(there));
-        }
-        focused(ui.painter(), rect, 7.0, &answer);
-        write_mid(ui.painter(), rect.center(), word, bold(12.5), wide, QUIET.lerp_to_gamma(TEXT, there.max(near(ui.ctx(), &answer))));
-        if answer.clicked() {
-            pressed = Some(at);
-        }
-    }
-    pressed
-}
-
-/// A line with a few words to choose from at its end.
-pub fn choice_item(ui: &egui::Ui, rect: Rect, (pic, colour): (Pic, Color32), words: &str, options: &[&str], on: Option<usize>, below: bool) -> Option<usize> {
-    if below {
-        ui.painter().hline(rect.left() + 14.0..=rect.right(), rect.top(), Stroke::new(1.0, white(14)));
-    }
-    badge(ui.painter(), rect.left_center() + vec2(25.0, 0.0), pic, colour, 26.0);
-    write(ui.painter(), rect.left_center() + vec2(50.0, 0.0), words, medium(14.0), 240.0, TEXT);
-    segments(ui, rect.right_center() - vec2(13.0, 0.0), words, options, on)
-}
-
-/// One of a few big choices, with room for a drawing above its name. Whether it was pressed, and how far it's the one that counts.
-pub fn tile(ui: &egui::Ui, rect: Rect, words: &str, on: bool) -> (bool, f32) {
-    let ctx = ui.ctx();
-    let answer = ui.interact(rect, Id::unique(("tile", words)), Sense::click());
-    answer.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, words));
-    let on = motion::turn(ctx, answer.id.with("on"), on, motion::QUICK);
-    let painter = ui.painter();
-    painter.rect_filled(rect, round(14.0), CARD.lerp_to_gamma(Color32::from_rgb(0x1E, 0x2B, 0x40), on));
-    glow(painter, rect, 14.0, 10, near(ctx, &answer) * (1.0 - on));
-    painter.rect_stroke(rect, round(14.0), Stroke::new(1.5, BLUE.gamma_multiply(on)), StrokeKind::Inside);
-    focused(painter, rect, 14.0, &answer);
-    write_mid(painter, pos2(rect.center().x, rect.bottom() - 20.0), words, bold(13.0), rect.width() - 12.0, TEXT);
-    (answer.clicked(), on)
-}
-
-pub fn title(ui: &egui::Ui, room: Rect, words: &str) {
-    write(ui.painter(), room.min + vec2(0.0, 13.0), words, bold(20.0), room.width() - 40.0, TEXT);
 }
 
 pub fn caption(ui: &egui::Ui, left: f32, y: f32, words: &str) {

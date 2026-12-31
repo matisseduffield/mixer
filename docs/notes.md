@@ -25,8 +25,8 @@ it only talks to this PC, and online only to look for new versions if that's swi
 - The Smooth taskbar has no row either (`LISTENING` in `mix.rs`). It only listens, for the little bars that move with the music, and to
   Windows that looks like playing.
 - **Settings**: the two favourites, a name and a drawing for each device and which are in the lists, which programs show up and for how
-  long, how the popup looks, and shortcuts that open Mixer, swap the output or mute the microphone. What's rarely needed is behind
-  Advanced options.
+  long, how the popup looks, and shortcuts that open Mixer, swap the output or mute the microphone. All of it is in view, in
+  small groups side by side.
 - Nothing runs while it's closed, except one look when a program has been quiet for half an hour, and a few tries if Windows' sound
   isn't there. Windows says when something changes. How loud things are is only asked while it's open.
   Which devices there are is only asked when Windows says those changed, and when the popup opens: that takes it far longer than saying

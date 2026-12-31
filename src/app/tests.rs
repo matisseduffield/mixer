@@ -1341,14 +1341,15 @@ fn a_shortcut_is_pressed_to_be_set() {
     s.key(Key::M, both);
     s.wait(0.1);
     assert_eq!(s.app.prefs.keys, [None, None, Some((3, 0x4D))]);
-    assert!(s.words().contains(&"Ctrl + Alt + M"));
+    // Each on a key of its own.
+    assert!(["Ctrl", "Alt", "M"].iter().all(|key| s.words().contains(key)), "{:?}", s.words());
     // The same keys for something else are taken from the first.
     s.click_on("Swap output");
     s.key(Key::M, both);
     assert_eq!(s.app.prefs.keys, [None, Some((3, 0x4D)), None]);
     s.tell.send(Event::Refused(1)).unwrap();
     s.wait(0.1);
-    assert!(s.words().contains(&"Ctrl + Alt + M is taken"));
+    assert!(s.words().contains(&"Another app has these keys"));
     s.click_on("No shortcut: Swap output");
     assert_eq!(s.app.prefs.keys, [None; 3]);
     s.tell.send(Event::Keys(2)).unwrap();
@@ -1366,7 +1367,7 @@ fn a_shortcut_can_be_a_digit_whatever_else_is_on_that_key() {
         s.click_on("Mute microphone");
         s.frame(vec![E::Key { key: sign, physical_key: Some(digit), pressed: true, repeat: false, modifiers }]);
         s.wait(0.1);
-        assert!(s.words().contains(&says), "{:?}", s.words());
+        assert!(says.split(" + ").all(|key| s.words().contains(&key)), "{:?}", s.words());
     }
     // On the keys to the right, without their numbers, it's something else.
     s.click_on("Mute microphone");
@@ -1440,7 +1441,6 @@ fn a_screen_reader_hears_what_stands_behind_a_line() {
     says(&mut s, "Swap output: Press the keys");
     s.key(Key::M, Default::default());
     says(&mut s, "Swap output: Hold two of Ctrl, Alt and Shift");
-    s.click_on("Advanced options");
     s.click_on("Reset settings");
     says(&mut s, "Reset settings: Press again");
 }
@@ -1455,7 +1455,6 @@ fn everything_goes_back_only_when_asked_twice() {
     s.frame(Vec::new());
     assert!(s.asks().is_empty());
     s.app.open_settings(&s.ctx.clone(), settings::Section::General);
-    s.click_on("Advanced options");
     s.click_on("Reset settings");
     assert!(!s.app.prefs.swap);
     s.click_on("Reset settings");
@@ -1465,7 +1464,7 @@ fn everything_goes_back_only_when_asked_twice() {
 #[test]
 fn the_popup_is_the_way_the_settings_say() {
     let mut s = settings(settings::Section::Popup);
-    for what in ["Always", "4", "All sound on top", "Show numbers", "Scroll wheel step 10", "Advanced options", "Close after choosing"] {
+    for what in ["Always", "4", "All sound on top", "Show numbers", "Scroll wheel step 10", "Close after choosing"] {
         s.click_on(what);
     }
     s.app.close();
@@ -1485,9 +1484,6 @@ fn the_settings_fit_and_rest() {
     use settings::Section::*;
     for section in [Devices, Apps, Popup, General, About] {
         let mut s = settings(section);
-        if matches!(section, Popup | General) {
-            s.click_on("Advanced options");
-        }
         s.wait(0.5);
         assert!(s.delay > Duration::from_secs(3600), "{section:?} wants another frame in {:?}", s.delay);
         let window = Rect::from_min_size(Pos2::ZERO, settings::SETTINGS).shrink(12.0);
@@ -1712,7 +1708,6 @@ fn looking_for_versions_is_off_until_its_switched_on() {
     s.click_on("Tell me about new versions");
     s.app.open_settings(&s.ctx.clone(), settings::Section::General);
     s.wait(0.5);
-    s.click_on("Advanced options");
     s.click_on("Reset settings");
     s.click_on("Reset settings");
     assert!(!s.app.updates.on());
