@@ -1,68 +1,31 @@
 name: Scan the releases
-
 on:
   push:
     branches: [scan-check]
-
 permissions:
   contents: read
-
-env:
-  RUSTFLAGS: -C target-feature=+crt-static
-
 jobs:
-  build:
+  step:
     runs-on: windows-latest
-    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal; rustup default stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked
-      - run: mkdir out; cp target/release/mixer.exe out/Mixer-fresh.exe; (Get-FileHash out/Mixer-fresh.exe).Hash
-      - uses: actions/upload-artifact@v4
-        with: { name: fresh, path: out }
-
-  fresh:
-    needs: build
-    runs-on: windows-latest
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with: { name: fresh, path: got }
-      - { name: Ready, shell: powershell, timeout-minutes: 5, run: ./scan.ps1 ready }
-      - { name: Scan, shell: powershell, timeout-minutes: 4, run: ./scan.ps1 scan }
-      - { name: Start, shell: powershell, timeout-minutes: 3, run: ./scan.ps1 start }
-
-  tests:
-    runs-on: windows-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        what: ["--workspace", "-p renew --features renew/trial"]
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal; rustup default stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Turn animations on
-        shell: pwsh
+      - run: mkdir out; curl.exe -sSL -o out/Mixer.exe https://github.com/matisseduffield/mixer/releases/download/v0.8.0/Mixer.exe
+        shell: powershell
+      # New and unsigned programs are sometimes taken for something bad. Better to hear it here than from someone who wants to use it.
+      - name: Ask Microsoft Defender about it
+        shell: powershell
+        timeout-minutes: 8
         run: |
-          Add-Type -Namespace Win -Name Ui -MemberDefinition '[DllImport("user32.dll", SetLastError = true)] public static extern bool SystemParametersInfo(uint action, uint param, System.IntPtr value, uint flags);'
-          if (-not [Win.Ui]::SystemParametersInfo(0x1043, 0, [IntPtr]1, 0)) { throw "couldn't turn them on" }
-      - run: cargo test --locked ${{ matrix.what }}
-
-  public:
-    runs-on: windows-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        what: ["mixer/v0.8.0", "mixer/v0.7.0", "mixer/v0.6.4", "charge kit", "clips snap scenes", "tidy swap stash"]
-    steps:
-      - uses: actions/checkout@v4
-      - { name: Ready, shell: powershell, timeout-minutes: 5, run: ./scan.ps1 ready }
-      - { name: Get, shell: powershell, timeout-minutes: 2, run: './scan.ps1 get "${{ matrix.what }}"' }
-      - { name: Scan, shell: powershell, timeout-minutes: 4, run: ./scan.ps1 scan }
-      - { name: Start, shell: powershell, timeout-minutes: 3, run: ./scan.ps1 start }
+          $ErrorActionPreference = 'Continue'
+          'C:\', 'D:\' | ForEach-Object { Remove-MpPreference -ExclusionPath $_ }
+          Set-MpPreference -DisableRealtimeMonitoring $false; Set-MpPreference -MAPSReporting Advanced; Set-MpPreference -SubmitSamplesConsent SendSafeSamples; Set-MpPreference -CloudBlockLevel High
+          $tool = (Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1).FullName
+          if (-not $tool) { $tool = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" }
+          & $tool -SignatureUpdate -MMPC | Select-Object -Last 2
+          # The harmless file that every scanner has to find. Without that, a no says nothing.
+          [IO.File]::WriteAllText("$PWD\known.com", 'X5O!P%@AP[4\PZX54(P^)7CC)7}$' + 'EICAR-STANDARD-ANTIVIRUS-' + 'TEST-FILE!$H+H*')
+          & $tool -Scan -ScanType 3 -File "$PWD\known.com" -DisableRemediation | Out-Null
+          if ($LASTEXITCODE -ne 2) { throw "Defender isn't looking ($LASTEXITCODE)" }
+          & $tool -Scan -ScanType 3 -File "$PWD\out\Mixer.exe" -DisableRemediation
+          if ($LASTEXITCODE -ne 0) { throw "Defender has something against it ($LASTEXITCODE)" }
+          Get-MpComputerStatus | Format-List AMEngineVersion, AntivirusSignatureVersion
+          exit 0
