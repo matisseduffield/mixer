@@ -53,6 +53,8 @@ const UNDER: f32 = 4.0;
 const AROUND: f32 = 4.0;
 /// Rows of it in view.
 const CHOICES: usize = 6;
+/// On a low screen, the programs make room for this many of them.
+const LEAST: usize = 3;
 const LOGO: f32 = 25.0;
 /// How long the focus may be gone right after opening. The second click of a double one on the bar takes it.
 const SETTLES: Duration = Duration::from_millis(500);
@@ -115,6 +117,8 @@ pub struct App {
     shown: bool,
     /// How much of it there is by now, with the gap over it.
     drawer: f32,
+    /// How much lower the programs are by now for a list that's open.
+    tuck: f32,
     /// The same for the list under a program's row: whose is wanted, whose is there, and how much of it. Another one waits until the last
     /// has closed.
     open_at: Option<String>,
@@ -215,6 +219,7 @@ impl App {
             list: None,
             shown: false,
             drawer: 0.0,
+            tuck: 0.0,
             open_at: None,
             shown_at: None,
             under: 0.0,
@@ -267,8 +272,8 @@ impl App {
                     ctx.input_mut(|i| i.pointer = Default::default());
                     ctx.memory_mut(|m| m.stop_text_input());
                     (self.waiting, self.unseen, self.problem, self.list, self.open_at, self.shown_at) = (false, true, false, None, None, None);
-                    [drawer(), under(), passed(false, false), passed(false, true), passed(true, false), passed(true, true)].into_iter().for_each(|id| motion::jump(ctx, id, 0.0));
-                    (self.drawer, self.under) = (0.0, 0.0);
+                    [drawer(), under(), tuck(), passed(false, false), passed(false, true), passed(true, false), passed(true, true)].into_iter().for_each(|id| motion::jump(ctx, id, 0.0));
+                    (self.drawer, self.under, self.tuck) = (0.0, 0.0, 0.0);
                     (self.opened, self.had_focus) = (Instant::now(), false);
                     self.watch(true);
                     // Written down once it closes: saving takes a moment, and the popup would come that much later.
@@ -471,7 +476,8 @@ impl App {
         let mut size = window_size(self.page, self.many());
         if self.page == Page::Main {
             // While the list closes, the window stays: it's see-through where nothing's drawn, and changing its size takes long.
-            size.y += self.extra(state) + self.drawer.max(self.drawn_out(state)) + self.under.max(self.opened_out(state));
+            let (drawn, opened, tucked) = (self.drawn_out(state), self.opened_out(state), self.tucked(state));
+            size.y += self.extra(state) + if self.tuck.max(tucked) > 0.0 { (self.drawer + self.under - self.tuck).max(drawn + opened - tucked) } else { self.drawer.max(drawn) + self.under.max(opened) };
         }
         if self.page == Page::Menu && notice::offer(&self.updates).is_some() {
             size.y += OPTION;
@@ -512,14 +518,14 @@ impl App {
 
     /// How many rows of it are in view.
     fn places(&self, state: &State) -> usize {
-        let rest = window_size(Page::Main, self.many()).y - 2.0 * ROOM + self.extra(state) + 2.0 * AROUND + UNDER;
+        let rest = window_size(Page::Main, self.many()).y - 2.0 * ROOM - self.tucked(state) + self.extra(state) + 2.0 * AROUND + UNDER;
         let room = ((self.tall - rest) / OPTION).max(2.0) as usize;
         (1 + state.choices_for(self.at().and_then(|row| row.own.as_deref())).len()).min(CHOICES).min(room)
     }
 
     /// How many rows of that list are in view.
     fn choices(&self, state: &State, input: bool) -> usize {
-        let rest = window_size(Page::Main, self.many()).y - 2.0 * ROOM + self.extra(state) + BESIDE + 2.0 * AROUND + if self.has_level(state, input) { ROW } else { 0.0 };
+        let rest = window_size(Page::Main, self.many()).y - 2.0 * ROOM - self.tucked(state) + self.extra(state) + BESIDE + 2.0 * AROUND + if self.has_level(state, input) { ROW } else { 0.0 };
         let room = ((self.tall - rest) / OPTION).max(2.0) as usize;
         state.choices(input).len().clamp(1, CHOICES).min(room)
     }
@@ -529,6 +535,19 @@ impl App {
         // Whatever else is open, the lists need some room too.
         let room = ((self.tall - MARGIN - SWITCH - ABOVE - BELOW - ROW) / ROW).max(1.0) as usize;
         self.rows.len().clamp(1, self.prefs.rows).min(room)
+    }
+
+    /// How much lower the programs get for the list that's open, on a screen without room for both. They scroll then.
+    fn tucked(&self, state: &State) -> f32 {
+        let list = if let Some(input) = self.list {
+            BESIDE + 2.0 * AROUND + OPTION * state.choices(input).len().clamp(1, LEAST) as f32 + if self.has_level(state, input) { ROW } else { 0.0 }
+        } else if self.shown_at.is_some() && self.shown_at == self.open_at {
+            2.0 * AROUND + UNDER + OPTION * LEAST as f32
+        } else {
+            return 0.0;
+        };
+        let room = ((self.tall - MARGIN - SWITCH - ABOVE - BELOW - self.extra(state) - list) / ROW).max(1.0) as usize;
+        ROW * self.many().saturating_sub(room) as f32
     }
 
     /// Where a list is that may be longer than what's in view of it. The wheel moves it over `zone`.
@@ -640,6 +659,15 @@ impl App {
         }
         self.drawer = motion::near(&ctx, motion::follow(&ctx, drawer(), self.drawn_out(&state), motion::SMOOTH));
         self.under = motion::near(&ctx, motion::follow(&ctx, under(), self.opened_out(&state), motion::SMOOTH));
+        let tuck = motion::near(&ctx, motion::follow(&ctx, tuck(), self.tucked(&state), motion::SMOOTH));
+        if tuck != self.tuck {
+            self.tuck = tuck;
+            // The program whose list opens stays in view.
+            if let Some(at) = self.open_at.as_ref().and_then(|open| self.rows.iter().position(|row| row.key == *open)) {
+                let high = ROW * self.many() as f32 - tuck;
+                self.scroll[0] = self.scroll[0].max(ROW * (at + 1) as f32 - high).min(ROW * at as f32);
+            }
+        }
         if self.under == 0.0 && self.shown_at != self.open_at {
             // The last one has closed. Another that's waiting for its turn starts at its top.
             self.shown_at = self.open_at.clone();
@@ -649,7 +677,7 @@ impl App {
         }
         let whole = self.whole(&state);
         // It's drawn against the bar, wherever the window is by now: when that grows, nothing below the list moves.
-        let seen = whole - vec2(0.0, if self.page == Page::Main { self.drawer.max(self.drawn_out(&state)) - self.drawer + self.under.max(self.opened_out(&state)) - self.under } else { 0.0 });
+        let seen = if self.page == Page::Main { window_size(Page::Main, self.many()) + vec2(0.0, self.extra(&state) + self.drawer + self.under - self.tuck) } else { whole };
         let top = if platform::hangs() { 0.0 } else { motion::near(&ctx, ctx.content_rect().height() - seen.y) };
         let sheet = Rect::from_min_size(pos2(0.0, top), seen).shrink(ROOM);
         let (focused, escape, beside) = ctx.input(|i| {
@@ -878,7 +906,7 @@ impl App {
         if self.prefs.whole {
             self.level(ui, first, state, false, self.prefs.names, false, open);
         }
-        let list = Rect::from_min_size(first.min + vec2(0.0, self.over_all()), vec2(WIDTH, ROW * self.many() as f32 + self.under));
+        let list = Rect::from_min_size(first.min + vec2(0.0, self.over_all()), vec2(WIDTH, ROW * self.many() as f32 - self.tuck + self.under));
         // The wheel changes volumes, but over the logos it goes through the rows. Not over the list between them.
         let logos = list.with_max_x(list.left() + 50.0);
         let open_at = self.rows.iter().position(|row| self.shown_at.as_ref() == Some(&row.key));
@@ -1111,6 +1139,10 @@ fn scrolled(which: usize) -> Id {
 
 fn under() -> Id {
     Id::unique("under")
+}
+
+fn tuck() -> Id {
+    Id::unique("tuck")
 }
 
 fn drawer() -> Id {

@@ -121,7 +121,7 @@ fn looked_up((size, dots): &([usize; 2], Vec<Color32>), u: f32, v: f32) -> [f32;
 
 const GREEN_WALL: Color32 = Color32::from_rgb(0x49, 0x69, 0x5F);
 
-fn made_up(apps: &[(&str, u8)]) -> State {
+pub fn made_up(apps: &[(&str, u8)]) -> State {
     let (outputs, mics) = mixer::mix::made_up_devices();
     let apps = apps
         .iter()
@@ -336,7 +336,7 @@ impl Screen {
         self.wait(0.5);
     }
 
-    fn key_escape(&mut self) {
+    pub fn key_escape(&mut self) {
         self.frame(vec![E::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
         self.wait(0.5);
     }
@@ -376,5 +376,34 @@ fn names_going_by() {
     for at in 1..4 {
         screen.wait([1.0, 0.6, 4.0][at - 1]);
         save(&screen, at);
+    }
+}
+
+/// Eight programs and a list open, on the screens of small laptops.
+#[test]
+#[ignore = "only when pictures are wanted"]
+fn low_screens() {
+    let folder = std::path::PathBuf::from(std::env::var_os("MIXER_PICTURES").expect("MIXER_PICTURES says where they go"));
+    const MORE: &[(&str, u8)] = &[("Discord", 64), ("Spotify", 28), ("Steam", 80), ("Chrome", 97), ("Zoom", 12), ("Slack", 40), ("Vlc", 5), ("Starfall", 50)];
+    for (name, scale, free) in [("1080", 2.0, 952), ("768", 1.5, 672)] {
+        let mut screen = Screen::scaled(made_up(MORE), scale);
+        (screen.app.prefs.rows, screen.app.prefs.own) = (8, true);
+        screen.open(false);
+        screen.app.free = free;
+        screen.wait(0.5);
+        let save = |screen: &Screen, what: &str| screen.paper.draw(&screen.ctx, screen.size(), scale, GREEN_WALL).save(folder.join(format!("low {name} {what}.png"))).unwrap();
+        save(&screen, "closed");
+        screen.click(pos2(ROOM + 80.0, ROOM + MARGIN + SWITCH / 2.0));
+        for step in 0..4 {
+            save(&screen, &format!("opening {step}"));
+            screen.wait(0.05);
+        }
+        screen.wait(0.5);
+        save(&screen, "output");
+        screen.key_escape();
+        screen.wait(0.5);
+        screen.right_click(super::tests::at(6, 31.0));
+        screen.wait(0.5);
+        save(&screen, "own");
     }
 }

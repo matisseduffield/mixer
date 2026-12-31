@@ -997,6 +997,58 @@ fn the_keyboard_gets_to_every_program() {
     assert_eq!(motion::follow(&s.ctx, scrolled(0), 0.0, motion::QUICK), 0.0);
 }
 
+/// 1920 x 1080 at 200%, 1366 x 768 at 150% and at 125%, with Windows' own bar.
+#[test]
+fn on_a_low_screen_a_list_and_eight_programs_fit() {
+    for (scale, free) in [(2.0, 1080 - 96 - 32), (1.5, 768 - 72 - 24), (1.25, 768 - 60 - 20)] {
+        for whole in [false, true] {
+            let names = ["Discord", "Spotify", "Steam", "Chrome", "Zoom", "Slack", "Vlc", "Starfall"];
+            let mut s = Screen::scaled(pictures::made_up(&names.map(|name| (name, 50))), scale);
+            (s.app.prefs.rows, s.app.prefs.own, s.app.prefs.whole, s.app.prefs.names) = (8, true, whole, true);
+            s.open(false);
+            s.app.free = free;
+            s.wait(0.5);
+            let low = |s: &Screen, what: &str| {
+                let high = (s.size().y - 2.0 * ROOM) * scale;
+                assert!(high <= free as f32 + 1.0, "{what} is {high} high, with room for {free} at {scale}");
+            };
+            low(&s, "closed");
+            let many = s.app.many();
+            for input in [false, true] {
+                s.click(top(input));
+                for _ in 0..12 {
+                    s.wait(0.03);
+                    low(&s, "a list that opens");
+                }
+                s.wait(0.5);
+                assert!(s.app.choices(&s.app.state(), input) >= 2);
+                s.key_escape();
+                for _ in 0..12 {
+                    s.wait(0.03);
+                    low(&s, "a list that closes");
+                }
+                s.wait(0.5);
+            }
+            // All the programs are back, and the lowest one's own list comes into view with its row.
+            assert_eq!((s.app.many(), s.app.tuck), (many, 0.0));
+            s.app.scroll[0] = 1000.0;
+            s.wait(0.5);
+            let last = s.texts.iter().find(|(text, _)| text == "Starfall").unwrap().1.center();
+            s.right_click(last);
+            for _ in 0..12 {
+                s.wait(0.03);
+                low(&s, "a program's own list");
+            }
+            s.wait(0.5);
+            assert!(s.words().contains(&"Starfall") && s.words().contains(&"Same as the rest"), "{:?}", s.words());
+            assert!(s.app.places(&s.app.state()) >= LEAST);
+            s.key_escape();
+            s.wait(1.0);
+            low(&s, "closed again");
+        }
+    }
+}
+
 #[test]
 fn more_outputs_than_fit_scroll() {
     let outputs = (0..20).map(|i| Output::new(&format!("o{i}"), &format!("Output {i}"), Kind::Speakers)).collect();
