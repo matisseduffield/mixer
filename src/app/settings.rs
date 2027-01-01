@@ -149,7 +149,7 @@ impl App {
                 Section::Apps => self.apps(&mut page, inner, &state),
                 Section::Popup => self.popup(&page, inner),
                 Section::General => self.general(&page, inner),
-                Section::About => self.about(&page, inner, &state),
+                Section::About => self.about(&page, inner),
             }
             let escape = ctx.input(|i| i.key_pressed(Key::Escape));
             let back = escape && self.step_back(&ctx);
@@ -703,44 +703,41 @@ impl App {
 
     // ------------------------------------------------------------ about
 
-    fn about(&mut self, ui: &egui::Ui, room: Rect, state: &State) {
+    fn about(&mut self, ui: &egui::Ui, room: Rect) {
         let painter = ui.painter();
-        let middle = pos2(room.center().x, room.top() + 70.0);
-        let mark = self.mark(ui.ctx(), 88.0);
-        painter.image(mark.id(), Rect::from_center_size(middle, Vec2::splat(88.0)), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+        let (buttons, spot, less) = popup::links::places(notice::has_card(&self.updates));
+        let middle = pos2(room.center().x, room.top() + 64.0 + less * 0.375);
+        let mark = self.mark(ui.ctx(), 72.0);
+        painter.image(mark.id(), Rect::from_center_size(middle, Vec2::splat(72.0)), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
         // Its lower half is as dark as the page.
-        painter.rect_stroke(Rect::from_center_size(middle, Vec2::splat(88.0)), round(20.0), Stroke::new(1.0, white(24)), StrokeKind::Inside);
-        write_mid(painter, middle + vec2(0.0, 72.0), NAME, bold(22.0), 200.0, TEXT);
-        write_mid(painter, middle + vec2(0.0, 96.0), &format!("Version {VERSION}"), medium(13.0), 200.0, QUIET);
-        let there = |all: Vec<&Output>| all.iter().filter(|o| !o.off).count();
-        let tiles = [
-            (Pic::Kind(Kind::Headset), there(state.known(false)), "Outputs"),
-            (Pic::Kind(Kind::Mic), there(state.known(true)), "Microphones"),
-            (Pic::Icon(Icon::Bars), state.apps.iter().filter(|app| app.playing).count(), "Playing now"),
-        ];
-        let (top, wide) = (middle.y + 130.0, 132.0);
+        painter.rect_stroke(Rect::from_center_size(middle, Vec2::splat(72.0)), round(16.0), Stroke::new(1.0, white(24)), StrokeKind::Inside);
+        write_mid(painter, middle + vec2(0.0, 55.0), NAME, bold(22.0), 200.0, TEXT);
+        write_mid(painter, middle + vec2(0.0, 77.0), &format!("Version {VERSION}"), medium(13.0), 200.0, QUIET);
+        let mut pressed = popup::links::row(ui, middle + vec2(0.0, buttons), NAME, VERSION);
+        let (top, wide) = (middle.y + spot, 132.0);
         let left = room.center().x - (3.0 * wide + 20.0) / 2.0;
         if notice::has_card(&self.updates) {
             notice::card(ui, Rect::from_min_size(pos2(left, top), vec2(3.0 * wide + 20.0, 104.0)), &self.updates, NAME);
         } else {
-            for (at, (pic, number, words)) in tiles.into_iter().enumerate() {
-                let rect = Rect::from_min_size(pos2(left + at as f32 * (wide + 10.0), top), vec2(wide, 104.0));
-                card(painter, rect);
-                sign(painter, rect.min + vec2(27.0, 27.0), pic, 18.0, ICON);
-                write(painter, rect.min + vec2(14.0, 62.0), &number.to_string(), bold(17.0), wide - 28.0, TEXT);
-                write(painter, rect.min + vec2(14.0, 83.0), words, medium(12.5), wide - 28.0, QUIET);
-            }
+            pressed = pressed.or(popup::links::news(ui, Rect::from_min_size(pos2(left, top), vec2(3.0 * wide + 20.0, popup::links::NEWS)), NAME, CHANGELOG));
         }
-        let rect = Rect::from_min_size(pos2(left, top + 114.0), vec2(3.0 * wide + 20.0, LINE_HIGH));
+        // The Store brings new versions, so there's no switch for them then.
+        let switch = if notice::from_store() { 0.0 } else { notice::SWITCHES + 10.0 };
+        if switch > 0.0 {
+            notice::switches(ui, Rect::from_min_size(pos2(left, top + 114.0 - less), vec2(3.0 * wide + 20.0, notice::SWITCHES)), &self.updates, "While it’s closed");
+        }
+        let rect = Rect::from_min_size(pos2(left, top + 114.0 - less + switch), vec2(3.0 * wide + 20.0, LINE_HIGH));
         card(painter, rect);
         if item(ui, rect, &Item { pic: Pic::Icon(Icon::Folder), words: "Files", tail: Tail::More, below: false }).clicked()
             && let Some(folder) = self.reader.file.parent()
         {
             platform::show_folder(folder);
         }
-        // The Store brings new versions, so there's no switch for them then.
-        if !notice::from_store() {
-            notice::switches(ui, Rect::from_min_size(pos2(left, top + 114.0 + LINE_HIGH + 10.0), vec2(3.0 * wide + 20.0, notice::SWITCHES)), &self.updates, "While it’s closed");
+        if let Some(address) = pressed {
+            // A test presses them too.
+            if !cfg!(test) {
+                popup::platform::open_page(&address);
+            }
         }
     }
 }

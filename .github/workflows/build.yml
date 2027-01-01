@@ -73,4 +73,7 @@ jobs:
         # A draft: `update.txt` is signed where the key is and goes on it before anyone sees it, see docs/notes.md.
         run: |
           sha256sum out/Mixer.exe
-          gh release create "$GITHUB_REF_NAME" out/Mixer.exe out/THIRD-PARTY.txt --title "Mixer ${GITHUB_REF_NAME#v}" --generate-notes --draft
+          # What's new comes from CHANGELOG.md. Without an entry for this version there's no release.
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on = ($2 == v); next} on' CHANGELOG.md > news.md
+          grep -q . news.md
+          gh release create "$GITHUB_REF_NAME" out/Mixer.exe out/THIRD-PARTY.txt --title "Mixer ${GITHUB_REF_NAME#v}" --notes-file news.md --draft

@@ -71,6 +71,8 @@ const CARD: Color32 = Color32::from_rgb(0x20, 0x23, 0x25);
 const LEAF: Color32 = Color32::from_rgb(0x34, 0xC1, 0x6B);
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// What each version brought. The newest is on the About page.
+const CHANGELOG: &str = include_str!("../CHANGELOG.md");
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
