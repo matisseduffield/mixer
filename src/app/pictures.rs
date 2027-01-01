@@ -378,7 +378,7 @@ fn settings_pictures() {
             screen.click_on("Slack");
             screen.click_on("Zoom");
             save("s4 apps", &screen);
-            screen.click_on("An output for each app");
+            screen.click_on("Pick an output per app");
             save("s4 apps, own output", &screen);
             let mut screen = Screen::scaled(made_up(&[]), 2.0);
             screen.app.open_settings(&screen.ctx.clone(), Section::Apps);

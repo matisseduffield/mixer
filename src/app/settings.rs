@@ -218,7 +218,9 @@ impl App {
     fn devices(&mut self, ui: &mut egui::Ui, room: Rect, state: &State) {
         let wide = (room.width() - GAP) / 2.0;
         let column = |right: bool, top: f32, high: f32| Rect::from_min_size(pos2(room.left() + if right { wide + GAP } else { 0.0 }, top), vec2(wide, high));
-        let mut y = room.top();
+        // Without these words nobody knows what the two are for.
+        write(ui.painter(), room.min + vec2(2.0, 8.0), "Swap between", bold(13.0), wide, QUIET);
+        let mut y = room.top() + 24.0;
         for side in [0, 1] {
             self.favourite(ui, column(side == 1, y, 76.0), side, state);
         }
@@ -514,7 +516,7 @@ impl App {
         });
         panes.right("Outputs", |rows| {
             let told = self.prefs.own.then_some(("Right-click an app in the popup", QUIET));
-            if rows.line(Pic::Kind(Kind::Headset), "An output for each app", told, End::Switch(self.prefs.own)).0.clicked() {
+            if rows.line(Pic::Kind(Kind::Headset), "Pick an output per app", told, End::Switch(self.prefs.own)).0.clicked() {
                 (self.prefs.own, changed) = (!self.prefs.own, true);
             }
             if rows.more(Pic::Icon(Icon::Windows), "Windows volume mixer", "") {
@@ -556,8 +558,8 @@ impl App {
         });
         panes.level();
         panes.left("Shows", |rows| {
-            changed |= rows.switch(Pic::Icon(Icon::Sort), "All sound on top", &mut self.prefs.whole);
-            changed |= rows.switch(Pic::Icon(Icon::Bars), "Show loudness", &mut self.prefs.loud);
+            changed |= rows.switch(Pic::Icon(Icon::Sort), "Volume for all sound", &mut self.prefs.whole);
+            changed |= rows.switch(Pic::Icon(Icon::Bars), "Show how loud it is", &mut self.prefs.loud);
             changed |= rows.switch(Pic::Icon(Icon::Name), "Show numbers", &mut self.prefs.numbers);
         });
         panes.right("Feel", |rows| {
@@ -602,7 +604,7 @@ impl App {
         });
         panes.left("Swapping", |rows| {
             let mut changed = rows.switch(Pic::Icon(Icon::Swap), "Double-click the icon to swap", &mut self.prefs.swap);
-            changed |= rows.switch(Pic::Icon(Icon::Phone), "Move calls too", &mut self.prefs.calls_along);
+            changed |= rows.switch(Pic::Icon(Icon::Phone), "Switch calls too", &mut self.prefs.calls_along);
             if changed {
                 self.keep_prefs();
             }
@@ -724,11 +726,11 @@ impl App {
         // The Store brings new versions, so there's no switch for them then.
         let switch = if notice::from_store() { 0.0 } else { notice::SWITCHES + 10.0 };
         if switch > 0.0 {
-            notice::switches(ui, Rect::from_min_size(pos2(left, top + 114.0 - less), vec2(3.0 * wide + 20.0, notice::SWITCHES)), &self.updates, "While it’s closed");
+            notice::switches(ui, Rect::from_min_size(pos2(left, top + 114.0 - less), vec2(3.0 * wide + 20.0, notice::SWITCHES)), &self.updates, "When you’re not using it");
         }
         let rect = Rect::from_min_size(pos2(left, top + 114.0 - less + switch), vec2(3.0 * wide + 20.0, LINE_HIGH));
         card(painter, rect);
-        if item(ui, rect, &Item { pic: Pic::Icon(Icon::Folder), words: "Files", tail: Tail::More, below: false }).clicked()
+        if item(ui, rect, &Item { pic: Pic::Icon(Icon::Folder), words: "Show its files", tail: Tail::More, below: false }).clicked()
             && let Some(folder) = self.reader.file.parent()
         {
             platform::show_folder(folder);

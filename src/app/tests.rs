@@ -469,11 +469,11 @@ fn an_output_for_each_app_is_off_until_its_switched_on() {
     assert!(s.app.shown_at.is_none());
     s.app.open_settings(&s.ctx.clone(), settings::Section::Apps);
     s.wait(0.5);
-    s.click_on("An output for each app");
+    s.click_on("Pick an output per app");
     assert!(Kept::load(&s.app.reader.file).prefs.own);
     // What was given here goes along, so that it can be undone.
     s.app.reader.kept.lock().unwrap().given.insert("spotify.exe".into(), "b".into());
-    s.click_on("An output for each app");
+    s.click_on("Pick an output per app");
     let last = s.asked.try_iter().filter_map(|ask| if let Ask::Rules(rules) = ask { Some(rules) } else { None }).last().unwrap();
     assert_eq!((last.own, last.given.len()), (false, 1));
 }
@@ -1464,7 +1464,7 @@ fn everything_goes_back_only_when_asked_twice() {
 #[test]
 fn the_popup_is_the_way_the_settings_say() {
     let mut s = settings(settings::Section::Popup);
-    for what in ["Always", "4", "All sound on top", "Show numbers", "Scroll wheel step 10", "Close after choosing"] {
+    for what in ["Always", "4", "Volume for all sound", "Show numbers", "Scroll wheel step 10", "Close after choosing"] {
         s.click_on(what);
     }
     s.app.close();
@@ -1734,7 +1734,7 @@ fn looking_for_versions_is_off_until_its_switched_on() {
     assert!(s.app.updates.on() && std::fs::read_to_string(&said).unwrap().contains("\"on\": true"));
     found(&s, Stage::Found);
     s.wait(0.5);
-    assert!(s.words().contains(&"Opens quicker") && !s.words().iter().any(|words| words.starts_with("New in")) && s.words().contains(&"Files"));
+    assert!(s.words().contains(&"Opens quicker") && !s.words().iter().any(|words| words.starts_with("New in")) && s.words().contains(&"Show its files"));
     s.click_on("Tell me about new versions");
     assert!(!s.app.updates.on());
     // Putting everything back switches it off too.

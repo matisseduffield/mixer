@@ -1,5 +1,10 @@
 # What's new in Mixer
 
+## 0.8.2 · 1 January 2027
+Clearer words in the settings
+- Devices says what the two big boxes are for
+- Plainer names for what the popup shows
+
 ## 0.8.1 · 1 January 2027
 New About page, with links and what's new
 - Buttons to the website, the source code and an address to write to
