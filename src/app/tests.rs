@@ -578,6 +578,7 @@ fn the_menu_can_be_opened_while_the_settings_are() {
     let mut s = Screen::with(THREE);
     s.open(true);
     let menu = s.size();
+    assert_eq!(s.words(), ["Settings", "Quit"]);
     s.app.close();
     s.app.open_settings(&s.ctx.clone(), settings::Section::General);
     s.wait(0.5);
@@ -1790,4 +1791,29 @@ fn the_log_starts_with_this_version() {
     let (version, line) = popup::links::newest(CHANGELOG).expect("CHANGELOG.md has no newest version");
     assert_eq!(version, VERSION, "CHANGELOG.md doesn't have this version yet");
     assert!(line.chars().count() <= 60 && !line.contains(['*', '`', '[', '#']), "{line}");
+}
+
+#[test]
+fn the_wheel_opens_the_settings_wherever_it_was() {
+    // While it's closed, over the popup, over its menu, and over the popup as it's going.
+    for before in 0..4 {
+        let mut s = Screen::with(THREE);
+        if before > 0 {
+            s.open(before == 2);
+        }
+        if before == 3 {
+            s.app.close();
+        }
+        s.tell.send(Event::Middle).unwrap();
+        s.frame(Vec::new());
+        assert!(s.app.settings.is_some(), "{before}");
+        s.tell.send(Event::Shown).unwrap();
+        s.wait(1.0);
+        assert!(s.app.settings.is_some() && s.app.settings.as_ref().unwrap().section == settings::Section::Devices, "{before}");
+        // Once more, and they stay on the page they're on.
+        s.app.settings.as_mut().unwrap().section = settings::Section::About;
+        s.tell.send(Event::Middle).unwrap();
+        s.wait(1.0);
+        assert!(s.app.settings.is_some() && !(s.app.settings.as_ref().unwrap().section == settings::Section::Devices), "{before}");
+    }
 }

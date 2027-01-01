@@ -11,6 +11,7 @@ use mixer::{
 };
 use popup::{
     look::{self, AMBER, BLUE, GREEN, QUIET, RED, ROOM, TEXT, WIDTH, bold, medium, white},
+    menu::{self, Choice},
     motion, notice, paint,
     platform::{self, Event, Window},
 };
@@ -38,10 +39,12 @@ const ROW: f32 = 42.0;
 /// From the switch to the first row and from the last one to the edge: as far as logos are from each other, and from the sides.
 const ABOVE: f32 = 8.5;
 const BELOW: f32 = 9.5;
-/// A row of the menu, as far around its tile on every side.
+/// The row that says that Windows refused something, and one in a list: as far around its tile on every side.
 const OPTION: f32 = 38.0;
 /// How high the two buttons at the top are.
 const SWITCH: f32 = 50.0;
+/// What the menu has.
+const MENU: [Choice; 2] = [Choice::Settings, Choice::Quit];
 /// The drawings to choose from in the settings.
 const CHIP: f32 = 40.0;
 /// Between the two buttons, and from them to their list.
@@ -82,11 +85,10 @@ pub enum Page {
     News,
 }
 
-/// With the room for its shadow, for this many programs.
+/// With the room for its shadow, for this many programs. The menu has a size of its own.
 pub fn window_size(page: Page, many: usize) -> Vec2 {
     let height = match page {
-        Page::Main => MARGIN + SWITCH + ABOVE + ROW * many.max(1) as f32 + BELOW,
-        Page::Menu => 2.0 * MARGIN + OPTION * 3.0,
+        Page::Main | Page::Menu => MARGIN + SWITCH + ABOVE + ROW * many.max(1) as f32 + BELOW,
         Page::News => notice::PAGE,
     };
     vec2(WIDTH, height) + Vec2::splat(2.0 * ROOM)
@@ -270,6 +272,12 @@ impl App {
             self.listen(ctx, None);
         }
         while let Ok(event) = self.events.try_recv() {
+            // The wheel leads to the settings as the menu does, without showing that.
+            let wheel = event == Event::Middle;
+            if wheel && self.settings.is_some() {
+                continue;
+            }
+            let event = if wheel { Event::Opened { menu: true } } else { event };
             match event {
                 Event::Opened { menu } => {
                     motion::settle(!self.prefs.moving);
@@ -308,10 +316,13 @@ impl App {
                     self.keep_place();
                 }
                 Event::Swap if self.prefs.swap => self.other_side(),
-                Event::Swap => {}
+                Event::Swap | Event::Middle => {}
                 Event::Keys(1) => self.other_side(),
                 Event::Keys(_) => self.hush(None),
                 Event::Refused(which) => self.taken[which] = true,
+            }
+            if wheel {
+                self.open_settings(ctx, settings::Section::Devices);
             }
         }
     }
@@ -488,14 +499,14 @@ impl App {
 
     /// How big the window has to be for what's shown now.
     fn whole(&self, state: &State) -> Vec2 {
+        if self.page == Page::Menu {
+            return menu::size(&MENU, &self.updates) + Vec2::splat(2.0 * ROOM);
+        }
         let mut size = window_size(self.page, self.many());
         if self.page == Page::Main {
             // While the list closes, the window stays: it's see-through where nothing's drawn, and changing its size takes long.
             let (drawn, opened, tucked) = (self.drawn_out(state), self.opened_out(state), self.tucked(state));
             size.y += self.extra(state) + if self.tuck.max(tucked) > 0.0 { (self.drawer + self.under - self.tuck).max(drawn + opened - tucked) } else { self.drawer.max(drawn) + self.under.max(opened) };
-        }
-        if self.page == Page::Menu && notice::offer(&self.updates).is_some() {
-            size.y += OPTION;
         }
         size
     }
@@ -695,7 +706,7 @@ impl App {
         let seen = if self.page == Page::Main { window_size(Page::Main, self.many()) + vec2(0.0, self.extra(&state) + self.drawer + self.under - self.tuck) } else { whole };
         let above = self.above(&ctx, seen.y);
         let top = if platform::hangs() { 0.0 } else { motion::near(&ctx, ctx.content_rect().height() - seen.y - above) };
-        let all = Rect::from_min_size(pos2(0.0, top), seen + vec2(0.0, above)).shrink(ROOM);
+        let all = Rect::from_min_size(pos2(menu::across(&ctx, seen.x), top), seen + vec2(0.0, above)).shrink(ROOM);
         let sheet = notice::beside(&ctx, all, above);
         let asks = notice::card_at(&ctx, all);
         let (focused, escape, beside) = ctx.input(|i| {
@@ -750,7 +761,7 @@ impl App {
                     if state.refused {
                         // Its tile is right under the logos.
                         let row = Rect::from_min_max(sheet.left_bottom() + vec2(12.0, -MARGIN - OPTION), sheet.right_bottom() - vec2(12.0, MARGIN));
-                        if option(ui, row, "refused", "Windows wouldn’t switch", Tile::Alert) {
+                        if refused(ui, row, "Windows wouldn’t switch") {
                             platform::open_page("ms-settings:sound");
                             self.close();
                         }
@@ -1071,29 +1082,18 @@ impl App {
     }
 
     fn menu(&mut self, ui: &mut egui::Ui, sheet: Rect) {
-        let offer = notice::offer(&self.updates);
-        let first = usize::from(offer.is_some());
-        let row = |at: usize| Rect::from_min_size(sheet.min + vec2(MARGIN, MARGIN + at as f32 * OPTION), vec2(WIDTH - 2.0 * MARGIN, OPTION));
-        if let Some(words) = offer
-            && option(ui, row(0), "update", &words, Tile::Get)
-        {
-            self.updates.get();
-            platform::left_menu();
-            self.turn_to(&ui.ctx().clone(), Page::News);
-            return;
-        }
-        if option(ui, row(first), "settings", "Settings", Tile::Sliders) {
-            self.open_settings(&ui.ctx().clone(), settings::Section::Devices);
-            return;
-        }
-        if option(ui, row(first + 1), "windows", "Windows sound settings", Tile::Windows) {
-            platform::open_page("ms-settings:sound");
-            self.close();
-        }
-        if option(ui, row(first + 2), "quit", &format!("Quit {NAME}"), Tile::Power) {
-            self.window.hide();
-            self.keep_place();
-            platform::leave();
+        match menu::draw(ui, sheet, &MENU, &self.updates) {
+            None => {}
+            Some(menu::Pressed::Update) => {
+                platform::left_menu();
+                self.turn_to(&ui.ctx().clone(), Page::News);
+            }
+            Some(menu::Pressed::Of(Choice::Quit)) => {
+                self.window.hide();
+                self.keep_place();
+                platform::leave();
+            }
+            Some(menu::Pressed::Of(_)) => self.open_settings(&ui.ctx().clone(), settings::Section::Devices),
         }
     }
 }
@@ -1650,18 +1650,9 @@ fn chip(ui: &egui::Ui, rect: Rect, kind: Kind, on: bool) -> bool {
     answer.clicked()
 }
 
-/// What's drawn on a row's tile.
-enum Tile {
-    Sliders,
-    Windows,
-    Power,
-    Alert,
-    Get,
-}
-
-/// A row of the menu: a drawing, and words.
-fn option(ui: &egui::Ui, rect: Rect, key: &str, words: &str, tile: Tile) -> bool {
-    let id = Id::unique(("option", key));
+/// A row for when something went wrong: a sign, and words.
+fn refused(ui: &egui::Ui, rect: Rect, words: &str) -> bool {
+    let id = Id::unique(("option", "refused"));
     let answer = ui.interact(rect, id, Sense::click());
     answer.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, words));
     if !in_view(ui, rect) {
@@ -1675,35 +1666,9 @@ fn option(ui: &egui::Ui, rect: Rect, key: &str, words: &str, tile: Tile) -> bool
         painter.rect_filled(grown, CornerRadius::same(10), white(16).gamma_multiply(lit));
     }
     let square = Rect::from_center_size(rect.left_center() + vec2(6.0 + 13.0, 0.0), Vec2::splat(26.0));
-    // Only trouble has a colour.
-    let (middle, ink) = (square.center(), if matches!(tile, Tile::Alert) { AMBER } else { QUIET });
-    match tile {
-        Tile::Windows => {
-            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                painter.rect_filled(Rect::from_center_size(middle + 3.25 * vec2(x, y), Vec2::splat(5.5)), CornerRadius::same(1), ink);
-            }
-        }
-        Tile::Power => {
-            let centre = middle + vec2(0.0, 0.5);
-            paint::line(painter, &paint::arc(centre, 5.75, 0.12, 0.88), false, 1.75, ink);
-            paint::line(painter, &[centre + vec2(0.0, -6.75), centre + vec2(0.0, -1.5)], false, 1.75, ink);
-        }
-        Tile::Sliders => {
-            for (y, x) in [(-3.5, 2.5), (3.5, -2.5)] {
-                paint::line(painter, &[middle + vec2(-6.5, y), middle + vec2(6.5, y)], false, 1.6, ink);
-                painter.circle_filled(middle + vec2(x, y), 2.9, ink);
-            }
-        }
-        Tile::Get => {
-            for points in [&[(0.0, -5.4), (0.0, 1.8)][..], &[(-3.1, -1.1), (0.0, 2.0), (3.1, -1.1)], &[(-4.8, 5.2), (4.8, 5.2)]] {
-                paint::line(painter, &points.iter().map(|(x, y)| middle + vec2(*x, *y)).collect::<Vec<_>>(), false, 1.8, ink);
-            }
-        }
-        Tile::Alert => {
-            paint::line(painter, &[middle + vec2(0.0, -5.5), middle + vec2(0.0, 1.0)], false, 2.2, ink);
-            painter.circle_filled(middle + vec2(0.0, 5.0), 1.4, ink);
-        }
-    }
+    let middle = square.center();
+    paint::line(painter, &[middle + vec2(0.0, -5.5), middle + vec2(0.0, 1.0)], false, 2.2, AMBER);
+    painter.circle_filled(middle + vec2(0.0, 5.0), 1.4, AMBER);
     let start = square.max.x + 11.0;
     let galley = cut(painter, words, 14.0, rect.right() - 6.0 - start, TEXT);
     painter.galley(pos2(start, motion::near(ctx, rect.center().y - galley.size().y / 2.0)), galley, TEXT);
