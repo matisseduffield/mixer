@@ -1734,7 +1734,7 @@ fn looking_for_versions_is_off_until_its_switched_on() {
     assert!(s.app.updates.on() && std::fs::read_to_string(&said).unwrap().contains("\"on\": true"));
     found(&s, Stage::Found);
     s.wait(0.5);
-    assert!(s.words().contains(&"Opens quicker") && !s.words().contains(&"Outputs") && s.words().contains(&"Files"));
+    assert!(s.words().contains(&"Opens quicker") && !s.words().iter().any(|words| words.starts_with("New in")) && s.words().contains(&"Files"));
     s.click_on("Tell me about new versions");
     assert!(!s.app.updates.on());
     // Putting everything back switches it off too.
@@ -1768,4 +1768,26 @@ fn what_could_not_be_written_down_is_written_a_minute_later() {
     s.app.again = Instant::now();
     s.app.try_again(&s.ctx.clone());
     assert!(!file.exists());
+}
+
+#[test]
+fn about_leads_to_the_site_the_source_and_someone_to_write_to() {
+    let mut s = opened();
+    s.app.open_settings(&s.ctx.clone(), settings::Section::About);
+    s.wait(0.5);
+    let new = &*format!("New in {VERSION}");
+    for link in ["Website", "Source code", new, "Contact"] {
+        s.click_on(link);
+    }
+    s.wait(0.5);
+    // A PC without anything to write mail with still says where to.
+    assert!(s.words().contains(&popup::links::CONTACT) && !s.words().contains(&"Contact"), "{:?}", s.words());
+}
+
+/// The log is written before a version goes out, and its first line has to fit into its row.
+#[test]
+fn the_log_starts_with_this_version() {
+    let (version, line) = popup::links::newest(CHANGELOG).expect("CHANGELOG.md has no newest version");
+    assert_eq!(version, VERSION, "CHANGELOG.md doesn't have this version yet");
+    assert!(line.chars().count() <= 60 && !line.contains(['*', '`', '[', '#']), "{line}");
 }

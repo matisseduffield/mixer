@@ -203,8 +203,10 @@ pub fn item(ui: &egui::Ui, rect: Rect, item: &Item<'_>) -> Response {
     let lit = near(ctx, &answer);
     glow(painter, rect.shrink(4.0), 9.0, 12, lit);
     focused(painter, rect.shrink(4.0), 9.0, &answer);
-    sign(painter, rect.left_center() + vec2(25.0, 0.0), item.pic, 18.0, ICON);
-    write(painter, rect.left_center() + vec2(50.0, 0.0), item.words, medium(14.0), rect.width() * 0.6, TEXT);
+    // On About it's below rows of the popup's own, and in line with them.
+    let (icon, size, words) = if matches!(item.tail, Tail::More) { (23.0, 16.0, 41.0) } else { (25.0, 18.0, 50.0) };
+    sign(painter, rect.left_center() + vec2(icon, 0.0), item.pic, size, ICON);
+    write(painter, rect.left_center() + vec2(words, 0.0), item.words, medium(14.0), rect.width() * 0.6, TEXT);
     let end = rect.right_center() - vec2(13.0, 0.0);
     match item.tail {
         Tail::Switch(on) => toggle(ui, end - vec2(17.0, 0.0), answer.id, on),
