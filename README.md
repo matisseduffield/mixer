@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[<img src="docs/get-windows.webp" width="276" alt="Download for Windows 10 and 11">](https://github.com/matisseduffield/mixer/releases/latest/download/Mixer.exe)[<img src="docs/get-linux.webp" width="276" alt="Get it for Linux. New">](https://github.com/matisseduffield/mixer/releases/tag/linux-v0.9.0)
+[<img src="docs/get-windows.webp" width="276" alt="Download for Windows 10 and 11">](https://github.com/matisseduffield/mixer/releases/latest/download/Mixer.exe)[<img src="docs/get-linux.webp" width="276" alt="Get it for Linux. New">](https://github.com/matisseduffield/mixer/releases/tag/linux-v0.9.1)
 
 </div>
 
@@ -26,10 +26,10 @@ Click the icon: every app that's playing has its own volume, and the two buttons
 | | File | Works on |
 |---|---|---|
 | **Windows** | [Mixer.exe](https://github.com/matisseduffield/mixer/releases/latest/download/Mixer.exe) | Windows 10 and 11. One file, nothing to install |
-| **Linux** | [Mixer-0.9.0.deb](https://github.com/matisseduffield/mixer/releases/download/linux-v0.9.0/Mixer-0.9.0.deb) | Ubuntu 22.04, Mint 21, Debian 12 and newer, on a 64-bit PC |
-| | [Mixer-0.9.0-linux.tar.gz](https://github.com/matisseduffield/mixer/releases/download/linux-v0.9.0/Mixer-0.9.0-linux.tar.gz) | Other Linux, 64-bit. Unpack it and start `mixer` |
+| **Linux** | [Mixer-0.9.1.deb](https://github.com/matisseduffield/mixer/releases/download/linux-v0.9.1/Mixer-0.9.1.deb) | Ubuntu 22.04, Mint 21, Debian 12 and newer, on a 64-bit PC |
+| | [Mixer-0.9.1-linux.tar.gz](https://github.com/matisseduffield/mixer/releases/download/linux-v0.9.1/Mixer-0.9.1-linux.tar.gz) | Other Linux, 64-bit. Unpack it and start `mixer` |
 
-**Linux is new.** It was tried on virtual desktops, but not on a real Linux PC yet. It works with PulseAudio and PipeWire. Only PulseAudio was tried so far. [More about it](https://github.com/matisseduffield/mixer/releases/tag/linux-v0.9.0)
+**Linux is new.** It was tried on virtual desktops, but not on a real Linux PC yet. It works with PulseAudio and PipeWire. Only PulseAudio was tried so far. [More about it](https://github.com/matisseduffield/mixer/releases/tag/linux-v0.9.1)
 
 On Windows, [Kit](https://github.com/matisseduffield/kit) gets all the apps in one go and keeps them new.
 
