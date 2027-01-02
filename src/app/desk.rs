@@ -208,7 +208,7 @@ impl App {
             if state.refused {
                 let row = area.with_min_y(area.bottom() - OPTION);
                 area.max.y -= OPTION + GAP;
-                if refused(ui, row.with_max_x(row.left() + 264.0), "Windows wouldn’t switch") {
+                if refused(ui, row.with_max_x(row.left() + 264.0), popup::here("Windows wouldn’t switch", "That didn’t work")) {
                     platform::open_page("ms-settings:sound");
                 }
             }

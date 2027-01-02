@@ -1,7 +1,9 @@
 //! Small sounds for what happens, made here instead of kept in files. They're off until somebody turns them on.
 
 use std::time::Duration;
+#[cfg(windows)]
 use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT};
+#[cfg(windows)]
 use windows_core::PCWSTR;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,6 +71,9 @@ pub fn play(chime: Chime, loud: f32, wait: Duration) {
         std::thread::sleep(wait);
         let file = chime.wave(loud);
         // It plays until its end before this goes on, so the file is there for as long as it's needed.
+        #[cfg(windows)]
         let _ = unsafe { PlaySoundW(PCWSTR(file.as_ptr().cast()), None, SND_MEMORY | SND_NODEFAULT) };
+        #[cfg(target_os = "linux")]
+        popup::platform::play(file);
     });
 }

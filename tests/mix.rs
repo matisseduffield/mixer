@@ -264,6 +264,7 @@ fn sonar_keeps_its_side_until_it_says_where_it_goes() {
     assert_eq!(left(&kept), "headset");
 }
 
+#[cfg(windows)]
 #[test]
 fn sonar_is_only_asked_on_this_pc() {
     use mixer::sonar::{here, routes};
@@ -334,6 +335,7 @@ fn a_microphone_is_called_after_what_it_is() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn a_copy_of_mixer_is_known_by_what_it_says_about_itself() {
     let copy = std::env::temp_dir().join(format!("Not what you think {}.exe", std::process::id()));
@@ -412,6 +414,7 @@ fn settings_are_not_lost_when_the_file_cannot_be_read_once() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn settings_that_cannot_be_opened_are_never_written_over() {
     use std::os::windows::fs::OpenOptionsExt;

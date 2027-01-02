@@ -852,7 +852,7 @@ impl App {
                     if state.refused {
                         // Its tile is right under the logos.
                         let row = Rect::from_min_max(sheet.left_bottom() + vec2(12.0, -MARGIN - OPTION), sheet.right_bottom() - vec2(12.0, MARGIN));
-                        if refused(ui, row, "Windows wouldn’t switch") {
+                        if refused(ui, row, popup::here("Windows wouldn’t switch", "That didn’t work")) {
                             platform::open_page("ms-settings:sound");
                             self.close(&ui.ctx().clone());
                         }

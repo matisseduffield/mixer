@@ -520,6 +520,7 @@ fn what_is_kept_out_is_not_there_right_after_a_start_either() {
     assert_eq!(app.rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["Discord", "Steam"]);
 }
 
+#[cfg(windows)]
 #[test]
 fn a_choice_made_while_the_settings_cannot_be_opened_leaves_the_others_alone() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -1150,7 +1151,8 @@ fn a_logo_is_made_again_only_when_it_has_to_be() {
     assert_eq!(s.app.logos.len(), 3);
     // There's nothing to find without a path, but with one there is.
     assert!(s.app.logo(&ctx, &unknown).is_none());
-    assert!(s.app.logo(&ctx, &found).is_some());
+    // A test on Linux has no programs with logos around.
+    assert!(!cfg!(windows) || s.app.logo(&ctx, &found).is_some());
     assert!(s.app.logo(&ctx, &unknown).is_none());
     s.open(false);
     assert!(!s.app.logos.contains_key("explorer.exe"), "it should be tried again");
@@ -1749,6 +1751,7 @@ fn looking_for_versions_is_off_until_its_switched_on() {
     assert!(!s.app.updates.on());
 }
 
+#[cfg(windows)]
 #[test]
 fn what_could_not_be_written_down_is_written_a_minute_later() {
     use std::os::windows::fs::OpenOptionsExt;

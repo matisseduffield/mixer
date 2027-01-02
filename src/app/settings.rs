@@ -274,8 +274,11 @@ impl App {
         let sonar = state.outputs.iter().chain(&state.mics).any(|o| o.sonar().is_some());
         let mut panes = Panes::new(ui, room, y);
         let windows = |rows: &mut Rows<'_>| {
-            if rows.more(Pic::Kind(Kind::Speakers), "Windows sound settings", "") {
+            if rows.more(Pic::Kind(Kind::Speakers), popup::here("Windows sound settings", "Sound settings"), "") {
+                #[cfg(windows)]
                 platform::open_page("ms-settings:sound");
+                #[cfg(target_os = "linux")]
+                mixer::sound::open_settings();
             }
         };
         if sonar {
@@ -523,8 +526,11 @@ impl App {
             if rows.line(Pic::Kind(Kind::Headset), "Pick an output per app", told, End::Switch(self.prefs.own)).0.clicked() {
                 (self.prefs.own, changed) = (!self.prefs.own, true);
             }
-            if rows.more(Pic::Icon(Icon::Windows), "Windows volume mixer", "") {
+            if rows.more(Pic::Icon(popup::here(Icon::Windows, Icon::Sliders)), popup::here("Windows volume mixer", "The desktop’s own mixer"), "") {
+                #[cfg(windows)]
                 platform::open_page("ms-settings:apps-volume");
+                #[cfg(target_os = "linux")]
+                mixer::sound::open_settings();
             }
         });
         panes.level();
@@ -585,8 +591,8 @@ impl App {
     fn general(&mut self, ui: &egui::Ui, room: Rect) {
         let mut panes = Panes::new(ui, room, room.top());
         panes.left(NAME, |rows| {
-            let refused = self.problem.then_some(("Windows refused that", WARM));
-            if rows.line(Pic::Icon(Icon::Windows), "Start with Windows", refused, End::Switch(self.along)).0.clicked() {
+            let refused = self.problem.then_some((popup::here("Windows refused that", "That didn’t work"), WARM));
+            if rows.line(Pic::Icon(popup::here(Icon::Windows, Icon::Power)), popup::here("Start with Windows", "Start when I sign in"), refused, End::Switch(self.along)).0.clicked() {
                 if cfg!(feature = "pretend") {
                     self.along = !self.along;
                 } else {

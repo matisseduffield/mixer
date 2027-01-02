@@ -36,7 +36,7 @@ fn main() {
         .with_decorations(false)
         .with_has_shadow(false)
         .with_transparent(true)
-        .with_resizable(false)
+        .with_resizable(cfg!(target_os = "linux")) // Some desktops there never change their mind about it.
         .with_taskbar(false)
         .with_always_on_top()
         // Starting with Windows shouldn't take the focus from anything.
