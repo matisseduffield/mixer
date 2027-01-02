@@ -6,6 +6,7 @@
 - **Switch** where sound comes out and which microphone is used, right in the popup. Double-click the icon to swap your two favourites.
 - **Set a volume** for each app that's playing. Click its logo to mute it, or the microphone at the top.
 - **Give an app its own output,** like music on the speakers. Switch it on in the settings, then right-click the app.
+- **A window of its own,** as big as you like, on the taskbar and in Alt+Tab. Choose it in the settings at “Opens as”.
 - **Shortcuts** to open Mixer, swap the output or mute the microphone.
 - **Muted stays muted,** also when another microphone takes over.
 - **Name your devices,** and choose which ones and which apps show up.

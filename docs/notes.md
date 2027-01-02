@@ -37,6 +37,13 @@ it only talks to this PC, and online only to look for new versions if that's swi
 - A right-click on the icon while the settings are open puts them away and opens the menu, as that's where Quit is.
 - Windows only says where the pointer is once it moves. If the popup comes up right under it, `told` in `popup/src/run.rs` asks before the
   first press or turn of the wheel.
+- **The big window** (`src/app/desk.rs`) takes the popup's place when "Opens as" in the settings says so. It's the popup's own window turned into an ordinary one (`unfold` in `platform.rs`), so there's still only one. The settings and the icon's
+  menu take its place for a moment, and it comes back as it was, minimised too. Its size and place are kept, and brought back onto a
+  screen that's there. Its cross closes it, and the icon opens it again.
+- While it's open, a double-click on the icon swaps and the window stays. The shortcut that opens Mixer minimises it. With Windows it
+  starts minimised. While it's minimised nothing is drawn and nobody asks how loud things are, and a new version can go in: that one
+  opens it again the same way.
+- Programs that start to play come at the end there, and those that stop go, but none while a button is held down.
 - The second click of a double one on a list does nothing (`second_click` in `app.rs`): the list has closed by then.
 - What couldn't be saved is tried again every minute, and so is a file that couldn't be read (`try_again` in `app.rs`).
 - Where the icon was pressed is only written down once the popup closes (`keep_place` in `app.rs`), as the popup would wait for it.

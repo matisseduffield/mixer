@@ -1,5 +1,12 @@
 # What's new in Mixer
 
+## 0.9.0 · 2 January 2027
+Mixer as a window of its own, if you like
+- Choose "Window" at "Opens as" in the settings, under General. The popup stays as it was
+- Pull it to any size. It stays open, on the taskbar and in Alt+Tab, and remembers its place
+- Drag any edge of the popup to make it bigger. Two clicks on the edge bring it back
+- More room shows more apps
+
 ## 0.8.3 · 1 January 2027
 A smaller right-click menu
 - The icon's menu has Settings and Quit. Everything else is in the app itself

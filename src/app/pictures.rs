@@ -450,3 +450,87 @@ fn only_the_question() {
     let ctx = s.ctx.clone(); s.app.open_settings(&ctx, settings::Section::About); s.wait(0.5);
     save("asks about", &s);
 }
+
+/// The big window in a few sizes, and the switch that leads there.
+#[test]
+#[ignore = "only when pictures are wanted"]
+fn desk_pictures() {
+    let folder = std::path::PathBuf::from(std::env::var_os("MIXER_PICTURES").expect("MIXER_PICTURES says where they go"));
+    let scale = std::env::var("MIXER_SCALE").ok().and_then(|scale| scale.parse().ok()).unwrap_or(2.0);
+    const MORE: &[(&str, u8)] = &[("Discord", 64), ("Spotify", 28), ("Chrome", 90), ("Steam", 80), ("Slack", 40), ("Zoom", 12), ("Starfall", 50)];
+    let save = |name: &str, screen: &Screen| screen.paper.draw(&screen.ctx, screen.size(), scale, GREEN_WALL).save(folder.join(format!("{name}.png"))).unwrap();
+    let desk = |apps: &[(&str, u8)], size: Vec2| {
+        let mut state = made_up(apps);
+        for (app, peak) in state.apps.iter_mut().zip([0.5, 0.64, 0.12, 0.0, 0.0, 0.0, 0.3]) {
+            app.peak = peak;
+        }
+        if apps.len() > 4 {
+            state.apps[4].muted = true;
+            state.apps[1].own = Some("socket".into());
+        }
+        let mut screen = Screen::scaled(state, scale);
+        screen.app.prefs.own = true;
+        screen.wide = size;
+        screen.app.show_desk(&screen.ctx.clone(), How::Front);
+        screen.wait(1.0);
+        screen
+    };
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let mut screen = Screen::scaled(made_up(&MORE[..3]), scale);
+            screen.app.open_settings(&screen.ctx.clone(), settings::Section::General);
+            screen.app.opens_as(true);
+            screen.wait(1.0);
+            save("d0 the switch", &screen);
+            let screen = desk(MORE, vec2(897.0, 460.0));
+            save("d1 the window", &screen);
+        });
+        threads.spawn(|| {
+            let mut screen = desk(MORE, vec2(897.0, 460.0));
+            screen.click_on("Output: ");
+            save("d2 outputs", &screen);
+            screen.key_escape();
+            let place = screen.app.rows[3].key.clone();
+            screen.app.open_at = Some(place);
+            screen.app.reader.state.lock().unwrap().refused = true;
+            screen.wait(0.5);
+            save("d3 own output and refused", &screen);
+        });
+        threads.spawn(|| {
+            save("d4 smallest", &desk(MORE, vec2(440.0, 300.0)));
+            save("d5 nothing playing", &desk(&[], vec2(560.0, 400.0)));
+            save("d6 few in a wide one", &desk(&MORE[..2], vec2(1000.0, 520.0)));
+        });
+    });
+}
+
+/// Pulled to other sizes: `MIXER_PULLED="304x0 480x0"`, which it does by itself too, in points without the shadow, where 0 is as it comes. With a clear background.
+#[test]
+#[ignore = "only when pictures are wanted"]
+fn pulled_pictures() {
+    let folder = std::path::PathBuf::from(std::env::var_os("MIXER_PICTURES").expect("MIXER_PICTURES says where they go"));
+    let scale = std::env::var("MIXER_SCALE").ok().and_then(|scale| scale.parse().ok()).unwrap_or(2.0);
+    const MORE: &[(&str, u8)] = &[("Discord", 64), ("Spotify", 28), ("Steam", 80), ("Chrome", 97), ("Zoom", 12), ("Slack", 40), ("Vlc", 5), ("Starfall", 50)];
+    let many = std::env::var("MIXER_MANY").ok().and_then(|many| many.parse().ok()).unwrap_or(MORE.len());
+    let mut screen = Screen::scaled(made_up(&MORE[..many]), scale);
+    screen.open(false);
+    for (at, size) in std::env::var("MIXER_PULLED").unwrap_or_else(|_| "304x0 480x0".into()).split_whitespace().enumerate() {
+        let some = |text: &str| text.parse::<f32>().ok().filter(|size| *size > 0.0);
+        let (wide, high) = size.split_once('x').unwrap();
+        pull::pull_to(some(wide), some(high));
+        screen.wait(if at == 0 { 0.5 } else { 0.0 });
+        screen.frame(vec![]);
+        clear(&screen.paper, &screen.ctx, screen.size(), scale).save(folder.join(format!("p{at:03}.png"))).unwrap();
+    }
+}
+
+/// On black and on white, and what's between them is how solid it is.
+fn clear(paper: &Paper, ctx: &egui::Context, size: Vec2, scale: f32) -> image::RgbaImage {
+    let (dark, light) = (paper.draw(ctx, size, scale, Color32::BLACK), paper.draw(ctx, size, scale, Color32::WHITE));
+    image::RgbaImage::from_fn(dark.width(), dark.height(), |x, y| {
+        let (on, off) = (dark.get_pixel(x, y).0, light.get_pixel(x, y).0);
+        let solid = 255 - (off[1] - on[1].min(off[1]));
+        let part = |at: usize| if solid == 0 { 0 } else { (u32::from(on[at]) * 255 / u32::from(solid)).min(255) as u8 };
+        image::Rgba([part(0), part(1), part(2), solid])
+    })
+}

@@ -95,6 +95,10 @@ impl App {
         self.along = platform::starts_with_windows();
         self.problem = false;
         self.list = None;
+        self.open_at = None;
+        if let Some(desk) = &mut self.desk {
+            desk.shown = false;
+        }
         self.watch(false);
         self.page = Page::Main;
         self.start_page(ctx);
@@ -154,7 +158,7 @@ impl App {
             let escape = ctx.input(|i| i.key_pressed(Key::Escape));
             let back = escape && self.step_back(&ctx);
             if icon_button(&behind, pos2(all.right() - 28.0, TITLE), 30.0, Icon::Cross, "Close").clicked() || escape && !back {
-                self.close();
+                self.close(&ctx);
             }
             self.over(ui, inner, &state);
         });
@@ -596,6 +600,10 @@ impl App {
                 // To hear what was chosen.
                 self.ring(Chime::Swap, Duration::ZERO);
             }
+            if let Some(at) = rows.choose(Pic::Icon(Icon::Grow), "Opens as", &["Popup", "Window"], Some(self.prefs.big.into())) {
+                self.opens_as(at == 1);
+                self.keep_prefs();
+            }
         });
         panes.right("Shortcuts", |rows| {
             self.shortcut(rows, 0, Pic::Icon(Icon::Grid), "Open Mixer");
@@ -630,6 +638,7 @@ impl App {
             kept.fill(&state);
         }
         self.prefs = Default::default();
+        self.opens_as(self.prefs.big);
         self.updates.reset();
         self.keep_prefs();
         if let Some(settings) = &mut self.settings {

@@ -20,7 +20,7 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{Dwm::*, Gdi::*},
     System::{LibraryLoader::*, Registry::*, SystemInformation::GetTickCount64, Threading::*},
-    UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
 static NAME: OnceLock<&'static str> = OnceLock::new();
@@ -78,6 +78,8 @@ pub enum Event {
     Swap,
     /// The icon was clicked with the wheel: the settings are wanted, and aren't open yet.
     Middle,
+    /// The app's big window is wanted rather than the popup. Only for apps that said so, see `opens_big`.
+    Big,
     /// These keys were pressed, from the second of `set_shortcuts` on. The first opens the popup.
     Keys(usize),
     /// Another program has these already.
@@ -111,6 +113,14 @@ static ANCHOR: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 static HIDDEN_AT: AtomicU64 = AtomicU64::new(0);
 /// The settings are open: an ordinary window rather than the popup.
 static SPREAD: AtomicBool = AtomicBool::new(false);
+/// What's open is the app's big window: one that can be pulled to any size and stays around, so it has a place on the bar like any other.
+static LOOSE: AtomicBool = AtomicBool::new(false);
+/// How small that can get, before scaling.
+static LEAST: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
+/// A click on the icon opens it, and not the popup.
+static BIG: AtomicBool = AtomicBool::new(false);
+/// How it was when the menu took its window.
+static BEFORE: Mutex<Option<Before>> = Mutex::new(None);
 /// The settings have been put in the middle, and may be dragged from there.
 static CENTRED: AtomicBool = AtomicBool::new(false);
 /// The keys that do something from anywhere: those held down, and the last one.
@@ -213,6 +223,82 @@ fn here() -> Screen {
     Screen::at(x, y, ROOM)
 }
 
+/// Where the popup goes just now: the screen, and how it's aimed there. `None` without a window, as in tests.
+pub(crate) fn stand() -> Option<(Screen, taskbar::Aim)> {
+    if crate::run::window() == 0 {
+        return None;
+    }
+    let screen = here();
+    let aim = screen.aim(None, anchor());
+    Some((screen, aim))
+}
+
+/// Where the mouse is on the screen, whatever the window does meanwhile.
+pub(crate) fn pointer_at() -> Option<(i32, i32)> {
+    let mut at = POINT { x: 0, y: 0 };
+    (unsafe { GetCursorPos(&mut at) } != 0).then_some((at.x, at.y))
+}
+
+/// Puts the popup's window there, between two of the screen's own pictures: what's drawn for that place has to follow at once.
+pub(crate) fn put_at([x, y, w, h]: [i32; 4]) {
+    unsafe {
+        DwmFlush();
+        SetWindowPos(crate::run::window() as HWND, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    }
+}
+
+/// The left, top, width and height of a window, in the screen's own dots.
+pub type Place = (i32, i32, i32, i32);
+
+/// How the big window comes up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum How {
+    /// In front of everything, with the focus.
+    Front,
+    /// Only on the bar.
+    Minimised,
+    /// As it was before the menu or the settings took its place. Nothing else loses the focus for it.
+    Back,
+}
+
+#[derive(Clone, Copy)]
+struct Before {
+    place: Place,
+    minimised: bool,
+    /// The window that was right over it.
+    over: isize,
+}
+
+fn scale_of(hwnd: HWND) -> f32 {
+    unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0
+}
+
+/// Which edge of a window of this size is there, if any, as Windows calls them.
+fn edge((w, h): (i32, i32), (x, y): (i32, i32), scale: f32) -> Option<u32> {
+    let near = |far: f32| (far * scale).round() as i32;
+    let (thin, corner) = (near(6.0), near(14.0));
+    if x < 0 || y < 0 || x >= w || y >= h || (x >= thin && y >= thin && x < w - thin && y < h - thin) {
+        return None;
+    }
+    Some(match (x < corner, x >= w - corner, y < corner, y >= h - corner) {
+        (true, _, true, _) => HTTOPLEFT,
+        (_, true, true, _) => HTTOPRIGHT,
+        (true, _, _, true) => HTBOTTOMLEFT,
+        (_, true, _, true) => HTBOTTOMRIGHT,
+        _ if x < thin => HTLEFT,
+        _ if x >= w - thin => HTRIGHT,
+        _ if y < thin => HTTOP,
+        _ => HTBOTTOM,
+    })
+}
+
+/// Where a window goes that was there the last time: all of it in view, and not bigger than there's room for.
+fn within(work: RECT, (x, y, w, h): Place, least: (i32, i32)) -> Place {
+    let (wide, high) = (work.right - work.left, work.bottom - work.top);
+    let (w, h) = (w.max(least.0).min(wide), h.max(least.1).min(high));
+    (x.min(work.right - w).max(work.left), y.min(work.bottom - h).max(work.top), w, h)
+}
+
 /// The window library leaves the top row of dots to Windows, which draws a white line there. This way all of it is ours. Nor may
 /// Windows draw a title bar over it, as it does for a moment when the popup gets the focus before `stay_out` has had its say.
 unsafe extern "system" fn all_of_it(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
@@ -221,6 +307,19 @@ unsafe extern "system" fn all_of_it(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
     const DRAW_FRAME: u32 = 0xAF;
     match message {
         WM_NCCALCSIZE if w != 0 => 0,
+        // All of it is the app's, so Windows doesn't know by itself that its edges can be pulled.
+        WM_NCHITTEST if LOOSE.load(Relaxed) => unsafe {
+            let mut rect: RECT = std::mem::zeroed();
+            GetWindowRect(hwnd, &mut rect);
+            let at = (i32::from(l as i16) - rect.left, i32::from((l >> 16) as i16) - rect.top);
+            edge((rect.right - rect.left, rect.bottom - rect.top), at, scale_of(hwnd)).unwrap_or(HTCLIENT) as LRESULT
+        },
+        WM_GETMINMAXINFO if LOOSE.load(Relaxed) && l != 0 => unsafe {
+            let answer = DefSubclassProc(hwnd, message, w, l);
+            let (least, scale) = (*LEAST.lock().unwrap(), scale_of(hwnd));
+            (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: (least.0 * scale).round() as i32, y: (least.1 * scale).round() as i32 };
+            answer
+        },
         WM_NCPAINT | DRAW_CAPTION | DRAW_FRAME => 0,
         // A bar can close the settings while they're minimised. The app isn't drawn then, so it couldn't say that only its window goes,
         // and all of it would stop.
@@ -331,7 +430,9 @@ impl Window {
     fn stay_out(self) {
         unsafe {
             let now = GetWindowLongPtrW(self.hwnd(), GWL_STYLE);
-            let wanted = (now | WS_POPUP as isize) & !((WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX) as isize);
+            // Without these two Windows wouldn't let anyone pull at its edges, nor would its place on the bar minimise it.
+            let own = if LOOSE.load(Relaxed) { WS_THICKFRAME | WS_MINIMIZEBOX } else { 0 };
+            let wanted = (now | (WS_POPUP | own) as isize) & !(((WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX) & !own) as isize);
             if wanted != now {
                 SetWindowLongPtrW(self.hwnd(), GWL_STYLE, wanted);
                 SetWindowPos(self.hwnd(), ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
@@ -372,6 +473,7 @@ impl Window {
     pub fn spread(self) {
         unsafe {
             SPREAD.store(true, Relaxed);
+            LOOSE.store(false, Relaxed);
             *COMING.lock().unwrap() = None;
             CENTRED.store(false, Relaxed);
             self.cloak(true);
@@ -388,8 +490,108 @@ impl Window {
         }
     }
 
-    /// Puts the settings away. What opens next is the popup.
+    /// Turns it into the app's big window: an ordinary one on the bar and in Alt + Tab, which can be pulled to any size down to `least`.
+    /// It goes where it was the last time, or to the middle of the screen the popup is on, `size` big. Both sizes are before scaling.
+    pub fn unfold(self, last: Option<Place>, size: (f32, f32), least: (f32, f32), how: How) {
+        // Tests have none.
+        if self.0 == 0 {
+            return;
+        }
+        let before = BEFORE.lock().unwrap().take();
+        let last = before.map(|before| before.place).or(last);
+        unsafe {
+            *LEAST.lock().unwrap() = least;
+            SPREAD.store(true, Relaxed);
+            LOOSE.store(true, Relaxed);
+            *COMING.lock().unwrap() = None;
+            CENTRED.store(true, Relaxed);
+            self.cloak(true);
+            self.unminimise();
+            // As with the settings.
+            ShowWindow(self.hwnd(), SW_HIDE);
+            self.round(true);
+            self.stay_out();
+            let screen = last.map_or_else(here, |(x, y, w, h)| Screen::at(x + w / 2, y + h / 2, ROOM));
+            let scale = screen.room as f32 / ROOM;
+            let dots = |(w, h): (f32, f32)| ((w * scale).round() as i32, (h * scale).round() as i32);
+            let (w, h) = dots(size);
+            let middle = || ((screen.work.left + screen.work.right - w) / 2, (screen.work.top + screen.work.bottom - h) / 2, w, h);
+            let (x, y, w, h) = within(screen.work, last.unwrap_or_else(middle), dots(least));
+            // The second time for a screen with another scale: coming there, it was made bigger or smaller by that.
+            for _ in 0..2 {
+                SetWindowPos(self.hwnd(), HWND_NOTOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+            match (how, before) {
+                (How::Minimised, _) | (How::Back, Some(Before { minimised: true, .. })) => {
+                    ShowWindow(self.hwnd(), SW_SHOWMINNOACTIVE);
+                }
+                (How::Back, Some(Before { over, .. })) => {
+                    let still = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+                    let over = over as HWND;
+                    // Under something that's always on top it would be that too.
+                    let under = !over.is_null() && IsWindow(over) != 0 && GetWindowLongPtrW(over, GWL_EXSTYLE) & WS_EX_TOPMOST as isize == 0;
+                    if !under || SetWindowPos(self.hwnd(), over, 0, 0, 0, 0, still) == 0 {
+                        SetWindowPos(self.hwnd(), HWND_TOP, 0, 0, 0, 0, still);
+                    }
+                }
+                _ => {
+                    ShowWindow(self.hwnd(), SW_SHOW);
+                    self.front();
+                }
+            }
+            if !later(UNCLOAK, 120) {
+                self.cloak(false);
+            }
+        }
+    }
+
+    /// Where the big window is now. `None` while it's minimised, or something else has its place.
+    pub fn at(self) -> Option<Place> {
+        unsafe {
+            let mut now: RECT = std::mem::zeroed();
+            let there = LOOSE.load(Relaxed) && !self.minimised() && IsWindowVisible(self.hwnd()) != 0 && GetWindowRect(self.hwnd(), &mut now) != 0;
+            there.then_some((now.left, now.top, now.right - now.left, now.bottom - now.top))
+        }
+    }
+
+    pub fn minimised(self) -> bool {
+        unsafe { IsIconic(self.hwnd()) != 0 }
+    }
+
+    pub fn minimise(self) {
+        unsafe { ShowWindow(self.hwnd(), SW_MINIMIZE) };
+    }
+
+    /// Whether the window library has shown it after the start, wherever that was.
+    pub fn is_there(self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd()) != 0 }
+    }
+
+    /// The big window was put away by something that didn't ask the app, such as a new version that couldn't start after all.
+    pub fn is_lost(self) -> bool {
+        self.0 != 0 && LOOSE.load(Relaxed) && !is_aside() && !self.is_there()
+    }
+
+    /// Notes how the big window is, as the menu is about to take its place.
+    fn remember(self) {
+        unsafe {
+            let minimised = self.minimised();
+            let mut over = GetWindow(self.hwnd(), GW_HWNDPREV);
+            while !over.is_null() && IsWindowVisible(over) == 0 {
+                over = GetWindow(over, GW_HWNDPREV);
+            }
+            self.cloak(true);
+            self.unminimise();
+            let mut now: RECT = std::mem::zeroed();
+            GetWindowRect(self.hwnd(), &mut now);
+            *BEFORE.lock().unwrap() = Some(Before { place: (now.left, now.top, now.right - now.left, now.bottom - now.top), minimised, over: over as isize });
+        }
+    }
+
+    /// Puts the settings away, or the big window. What opens next is the popup.
     pub fn gather(self) {
+        // Before it's hidden: the app may look in between, and would take it for lost and bring it back.
+        LOOSE.store(false, Relaxed);
         unsafe { ShowWindow(self.hwnd(), SW_HIDE) };
         SPREAD.store(false, Relaxed);
         self.round(false);
@@ -495,9 +697,14 @@ impl Window {
     }
 }
 
-/// Whether the popup or the settings can be seen.
+/// Whether the popup or the settings can be seen, or the big window while it isn't minimised.
 pub fn is_open() -> bool {
-    SHELL.get().is_some_and(|shell| shell.window.visible())
+    SHELL.get().is_some_and(|shell| shell.window.visible() && !(LOOSE.load(Relaxed) && shell.window.minimised()))
+}
+
+/// Whether a click on the icon, the shortcut and another start of the app open its big window, by `Event::Big`, and not the popup.
+pub fn opens_big(on: bool) {
+    BIG.store(on, Relaxed);
 }
 
 pub fn anchor() -> Option<(i32, i32)> {
@@ -582,8 +789,18 @@ fn clicked(shell: &Shell, menu: bool) {
     let window = shell.window;
     if SPREAD.load(Relaxed) {
         if !menu {
+            // The big window stays open while the sound is swapped, and the first click has only brought it to the front.
+            let now = unsafe { GetTickCount64() };
+            let quick = now.saturating_sub(CLICKED_AT.swap(now, Relaxed)) < u64::from(unsafe { GetDoubleClickTime() });
+            if (DOUBLE.swap(false, Relaxed) || quick) && LOOSE.load(Relaxed) {
+                CLICKED_AT.store(0, Relaxed);
+                (shell.tell)(Event::Swap);
+            }
             window.show();
             return;
+        }
+        if LOOSE.load(Relaxed) {
+            window.remember();
         }
         // The menu comes from the same window, so the settings make way for it. Minimised, they'd take it along.
         window.cloak(true);
@@ -624,9 +841,12 @@ fn clicked(shell: &Shell, menu: bool) {
 
 /// The icon was clicked with the wheel: straight to the settings, or to the front with them if they're open.
 fn wheeled(shell: &Shell) {
-    if SPREAD.load(Relaxed) {
+    if SPREAD.load(Relaxed) && !LOOSE.load(Relaxed) {
         shell.window.show();
         return;
+    }
+    if LOOSE.load(Relaxed) {
+        shell.window.unminimise();
     }
     MENU.store(false, Relaxed);
     (shell.tell)(Event::Middle);
@@ -637,6 +857,15 @@ fn open(shell: &Shell, menu: bool) {
         shell.window.show();
         return;
     }
+    if !menu && BIG.load(Relaxed) {
+        MENU.store(false, Relaxed);
+        (shell.tell)(Event::Big);
+        return;
+    }
+    open_small(shell, menu);
+}
+
+fn open_small(shell: &Shell, menu: bool) {
     MENU.store(menu, Relaxed);
     watch();
     (shell.tell)(Event::Opened { menu });
@@ -966,6 +1195,10 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             shell.window.hide_itself();
             (shell.tell)(Event::Closed);
         }
+        // The same keys put it away again.
+        WM_HOTKEY if LOOSE.load(Relaxed) && unsafe { GetForegroundWindow() } == shell.window.hwnd() => unsafe {
+            ShowWindowAsync(shell.window.hwnd(), SW_MINIMIZE);
+        },
         WM_HOTKEY => open(shell, false),
         WM_TIMER | ICON => settle(hwnd),
         LEAVE => crate::ending::asked(false),
@@ -1357,6 +1590,34 @@ pub(crate) mod tests {
             DestroyWindow(hwnd);
         }
         assert_eq!(MINIMISED.load(Relaxed), 0);
+    }
+
+    /// The app looks at every chance, so also while the big window is just being hidden. Taken for lost, it would come back over the menu.
+    #[test]
+    fn a_big_window_that_makes_way_for_the_menu_is_not_lost() {
+        let _alone = crate::taskbar::SHOWING.lock();
+        static LOST: AtomicIsize = AtomicIsize::new(-1);
+        unsafe extern "system" fn app(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if message == WM_WINDOWPOSCHANGED && unsafe { IsWindowVisible(hwnd) } == 0 {
+                LOST.store(Window(hwnd as isize).is_lost() as isize, Relaxed);
+            }
+            unsafe { DefWindowProcW(hwnd, message, w, l) }
+        }
+        let _turn = TURN.lock();
+        unsafe {
+            let class = wide(&format!("Popup test of making way {}", std::process::id()));
+            let mut kind: WNDCLASSW = std::mem::zeroed();
+            kind.lpfnWndProc = Some(app);
+            kind.lpszClassName = class.as_ptr();
+            RegisterClassW(&kind);
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), ptr::null(), WS_POPUP, 10, 10, 50, 50, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null());
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            LOOSE.store(true, Relaxed);
+            Window(hwnd as isize).gather();
+            assert!(!LOOSE.load(Relaxed) && !SPREAD.load(Relaxed));
+            DestroyWindow(hwnd);
+        }
+        assert_eq!(LOST.load(Relaxed), 0);
     }
 
     #[test]

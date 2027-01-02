@@ -13,7 +13,8 @@ use popup::{
     look::{self, AMBER, BLUE, GREEN, QUIET, RED, ROOM, TEXT, WIDTH, bold, medium, white},
     menu::{self, Choice},
     motion, notice, paint,
-    platform::{self, Event, Window},
+    platform::{self, Event, How, Window},
+    pull::{self, Limits},
 };
 use renew::Stage;
 use std::{
@@ -26,6 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod desk;
 mod panes;
 mod parts;
 #[cfg(test)]
@@ -36,6 +38,10 @@ mod tests;
 
 const MARGIN: f32 = 8.0;
 const ROW: f32 = 42.0;
+/// How high it gets at most, once the popup is pulled higher than the programs need.
+const TALL_ROW: f32 = 60.0;
+/// How wide the popup can be pulled.
+const WIDEST: f32 = 680.0;
 /// From the switch to the first row and from the last one to the edge: as far as logos are from each other, and from the sides.
 const ABOVE: f32 = 8.5;
 const BELOW: f32 = 9.5;
@@ -53,6 +59,8 @@ const BESIDE: f32 = 6.0;
 const BADGE: f32 = 14.0;
 /// From the list under a program's row to the next one.
 const UNDER: f32 = 4.0;
+/// How wide a program's name is beside its logo, in a popup that was pulled wide.
+const SPELLED: f32 = 124.0;
 /// Around the rows of that list.
 const AROUND: f32 = 4.0;
 /// Rows of it in view.
@@ -113,6 +121,10 @@ pub struct App {
     prefs: Prefs,
     /// The settings, while they're open. The window is theirs then.
     settings: Option<settings::Settings>,
+    /// The big window, while it's open. Its settings and the icon's menu take its place for a while.
+    desk: Option<desk::Desk>,
+    /// How that comes up, once the window library has shown its window for the first time.
+    starts: Option<How>,
     /// Which shortcuts another program has.
     taken: [bool; 3],
     along: bool,
@@ -170,6 +182,7 @@ impl App {
         let waker = cc.egui_ctx.clone();
         let lively = Arc::new(AtomicBool::new(true));
         let shows = lively.clone();
+        pull::remember(&platform::data_folder());
         let reader = Reader::start(platform::data_folder().join("mixer.json"), move |louder| wake(&waker, louder, &shows));
         platform::set_anchor(reader.kept.lock().unwrap().anchor);
         let (tell, events) = mpsc::channel();
@@ -185,9 +198,17 @@ impl App {
             app.updates = notice::begin(&cc.egui_ctx, NAME, VERSION, &["mixer.json"]);
         }
         app.ask_for_keys();
-        if quietly {
+        let up = app.reader.kept.lock().unwrap().up;
+        let renewed = std::env::args().any(|arg| arg == "--renewed");
+        platform::opens_big(app.prefs.big);
+        // Closed when a new version went in by itself, it stays closed.
+        if quietly && app.prefs.big && (up || !renewed) {
+            (app.waiting, app.starts) = (true, Some(How::Minimised));
+        } else if quietly {
             app.waiting = true;
             window.hide_once_drawn();
+        } else if !quietly && app.prefs.big {
+            (app.waiting, app.starts) = (true, Some(How::Front));
         } else {
             // Nothing opened it, so nothing will say that it can be seen either.
             motion::settle(!app.prefs.moving);
@@ -219,6 +240,8 @@ impl App {
             logos: HashMap::new(),
             prefs,
             settings: None,
+            desk: None,
+            starts: None,
             taken: [false; 3],
             along: false,
             problem: false,
@@ -278,12 +301,17 @@ impl App {
                 continue;
             }
             let event = if wheel { Event::Opened { menu: true } } else { event };
+            self.starts = None;
             match event {
                 Event::Opened { menu } => {
                     motion::settle(!self.prefs.moving);
                     // The menu was asked for while they were open.
                     if self.settings.take().is_some() {
                         self.ask_for_keys();
+                    }
+                    // So does the big window, and it comes back afterwards.
+                    if let Some(desk) = &mut self.desk {
+                        desk.shown = false;
                     }
                     self.turn_to(ctx, if menu { Page::Menu } else { Page::Main });
                     self.free = platform::free_height();
@@ -304,18 +332,27 @@ impl App {
                     let here = platform::anchor();
                     self.elsewhere |= std::mem::replace(&mut kept.anchor, here) != here;
                 }
+                Event::Shown if self.desk.as_ref().is_some_and(|desk| desk.shown) => {}
+                Event::Big => {
+                    motion::settle(!self.prefs.moving);
+                    self.logos.retain(|_, logo| logo.picture.is_some());
+                    self.show_desk(ctx, How::Front);
+                }
                 Event::Shown => {
                     self.take_rows();
                     self.unseen = false;
                     motion::begin(ctx, opening());
                 }
-                Event::Beside if self.settings.is_some() => {}
-                Event::Beside => self.close(),
+                Event::Beside if self.settings.is_some() || self.desk.as_ref().is_some_and(|desk| desk.shown) => {}
+                Event::Beside => self.close(ctx),
                 Event::Closed => {
                     self.put_away();
+                    if self.desk.is_some() {
+                        self.show_desk(ctx, How::Back);
+                    }
                     self.keep_place();
                 }
-                Event::Swap if self.prefs.swap => self.other_side(),
+                Event::Swap if self.prefs.swap && self.settings.is_none() => self.other_side(),
                 Event::Swap | Event::Middle => {}
                 Event::Keys(1) => self.other_side(),
                 Event::Keys(_) => self.hush(None),
@@ -453,6 +490,7 @@ impl App {
         if late {
             self.prefs = self.reader.prefs();
             platform::set_anchor(self.reader.kept.lock().unwrap().anchor);
+            platform::opens_big(self.prefs.big || self.desk.is_some());
             self.ask_for_keys();
             motion::settle(!self.prefs.moving);
         }
@@ -487,6 +525,7 @@ impl App {
         self.save();
         self.reader.tell_rules();
         self.ask_for_keys();
+        platform::opens_big(self.prefs.big || self.desk.is_some());
         motion::settle(!self.prefs.moving);
     }
 
@@ -504,11 +543,51 @@ impl App {
         }
         let mut size = window_size(self.page, self.many());
         if self.page == Page::Main {
+            size = self.main_size();
             // While the list closes, the window stays: it's see-through where nothing's drawn, and changing its size takes long.
             let (drawn, opened, tucked) = (self.drawn_out(state), self.opened_out(state), self.tucked(state));
             size.y += self.extra(state) + if self.tuck.max(tucked) > 0.0 { (self.drawer + self.under - self.tuck).max(drawn + opened - tucked) } else { self.drawer.max(drawn) + self.under.max(opened) };
         }
         size
+    }
+
+    /// How high the popup is without the rows.
+    const BARE: f32 = MARGIN + SWITCH + ABOVE + BELOW;
+
+    /// The main page with its shadow, as wide and as high as it was pulled, without what may open in it.
+    fn main_size(&self) -> Vec2 {
+        vec2(pull::across(), Self::BARE + self.row() * self.many() as f32) + Vec2::splat(2.0 * ROOM)
+    }
+
+    /// How small and how big it can be pulled: from as it comes to where every program has a high row.
+    fn limits(&self) -> Limits {
+        let rows = |many: usize, high: f32| Self::BARE + high * (many + usize::from(self.over_everything())) as f32;
+        let least = rows(self.many_by_itself(), ROW);
+        Limits { least: vec2(WIDTH, least), most: vec2(WIDEST, rows(self.rows.len().max(1), TALL_ROW).max(least)) }
+    }
+
+    /// How many programs are in view and how high each row is, going by how high the popup was pulled. First there are more rows, then
+    /// they spread out.
+    fn spread(&self) -> (usize, f32) {
+        let itself = self.many_by_itself();
+        if !pull::is_high() {
+            return (itself, ROW);
+        }
+        let limits = self.limits();
+        let over = usize::from(self.over_everything());
+        let high = pull::high(limits.least.y, limits.most.y) - Self::BARE;
+        // A hair more, as the numbers aren't whole.
+        let many = ((high / ROW + 0.01) as usize).saturating_sub(over).clamp(itself, self.rows.len().max(itself));
+        (many, (high / (many + over) as f32).clamp(ROW, TALL_ROW))
+    }
+
+    fn row(&self) -> f32 {
+        self.spread().1
+    }
+
+    /// Whether there's a slider for everything over the programs.
+    fn over_everything(&self) -> bool {
+        self.prefs.whole && !self.rows.is_empty()
     }
 
     /// What's there besides the programs: the slider for everything, and that Windows refused something.
@@ -518,7 +597,7 @@ impl App {
 
     /// How high the slider for everything over the programs is. Without any, it's there in their place.
     fn over_all(&self) -> f32 {
-        if self.prefs.whole && !self.rows.is_empty() { ROW } else { 0.0 }
+        if self.over_everything() { self.row() } else { 0.0 }
     }
 
     /// Whether the list has a slider at its foot. For the outputs there may be one already.
@@ -544,20 +623,25 @@ impl App {
 
     /// How many rows of it are in view.
     fn places(&self, state: &State) -> usize {
-        let rest = window_size(Page::Main, self.many()).y - 2.0 * ROOM - self.tucked(state) + self.extra(state) + 2.0 * AROUND + UNDER;
+        let rest = self.main_size().y - 2.0 * ROOM - self.tucked(state) + self.extra(state) + 2.0 * AROUND + UNDER;
         let room = ((self.tall - rest) / OPTION).max(2.0) as usize;
         (1 + state.choices_for(self.at().and_then(|row| row.own.as_deref())).len()).min(CHOICES).min(room)
     }
 
     /// How many rows of that list are in view.
     fn choices(&self, state: &State, input: bool) -> usize {
-        let rest = window_size(Page::Main, self.many()).y - 2.0 * ROOM - self.tucked(state) + self.extra(state) + BESIDE + 2.0 * AROUND + if self.has_level(state, input) { ROW } else { 0.0 };
+        let rest = self.main_size().y - 2.0 * ROOM - self.tucked(state) + self.extra(state) + BESIDE + 2.0 * AROUND + if self.has_level(state, input) { ROW } else { 0.0 };
         let room = ((self.tall - rest) / OPTION).max(2.0) as usize;
         state.choices(input).len().clamp(1, CHOICES).min(room)
     }
 
     /// How many programs are in view. With more, they scroll.
     fn many(&self) -> usize {
+        self.spread().0
+    }
+
+    /// The same while nobody has pulled the popup.
+    fn many_by_itself(&self) -> usize {
         // Whatever else is open, the lists need some room too.
         let room = ((self.tall - MARGIN - SWITCH - ABOVE - BELOW - ROW) / ROW).max(1.0) as usize;
         self.rows.len().clamp(1, self.prefs.rows).min(room)
@@ -572,8 +656,8 @@ impl App {
         } else {
             return 0.0;
         };
-        let room = ((self.tall - MARGIN - SWITCH - ABOVE - BELOW - self.extra(state) - list) / ROW).max(1.0) as usize;
-        ROW * self.many().saturating_sub(room) as f32
+        let room = ((self.tall - MARGIN - SWITCH - ABOVE - BELOW - self.extra(state) - list) / self.row()).max(1.0) as usize;
+        self.row() * self.many().saturating_sub(room) as f32
     }
 
     /// Where a list is that may be longer than what's in view of it. The wheel moves it over `zone`.
@@ -635,7 +719,7 @@ impl App {
     fn asked_to_close(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.close();
+            self.close(ctx);
         }
     }
 
@@ -668,7 +752,13 @@ impl App {
             return;
         }
         let state = self.state();
+        if self.desk.as_ref().is_some_and(|desk| desk.shown) {
+            self.draw_desk(ui, &state);
+            self.focus = ctx.memory(|m| m.focused());
+            return;
+        }
         self.tall = self.free as f32 / ctx.pixels_per_point();
+        pull::begin(&ctx, WIDEST);
         if self.unseen {
             // The sound thread is still taking a fresh look: who played last may have been a while ago.
             self.take_rows();
@@ -690,8 +780,8 @@ impl App {
             self.tuck = tuck;
             // The program whose list opens stays in view.
             if let Some(at) = self.open_at.as_ref().and_then(|open| self.rows.iter().position(|row| row.key == *open)) {
-                let high = ROW * self.many() as f32 - tuck;
-                self.scroll[0] = self.scroll[0].max(ROW * (at + 1) as f32 - high).min(ROW * at as f32);
+                let (each, high) = (self.row(), self.row() * self.many() as f32 - tuck);
+                self.scroll[0] = self.scroll[0].max(each * (at + 1) as f32 - high).min(each * at as f32);
             }
         }
         if self.under == 0.0 && self.shown_at != self.open_at {
@@ -703,14 +793,15 @@ impl App {
         }
         let whole = self.whole(&state);
         // It's drawn against the bar, wherever the window is by now: when that grows, nothing below the list moves.
-        let seen = if self.page == Page::Main { window_size(Page::Main, self.many()) + vec2(0.0, self.extra(&state) + self.drawer + self.under - self.tuck) } else { whole };
+        let seen = if self.page == Page::Main { self.main_size() + vec2(0.0, self.extra(&state) + self.drawer + self.under - self.tuck) } else { whole };
         let above = self.above(&ctx, seen.y);
         let top = if platform::hangs() { 0.0 } else { motion::near(&ctx, ctx.content_rect().height() - seen.y - above) };
-        let all = Rect::from_min_size(pos2(menu::across(&ctx, seen.x), top), seen + vec2(0.0, above)).shrink(ROOM);
+        let seen = seen + vec2(0.0, above);
+        let all = Rect::from_min_size(pull::corner(&ctx, seen).unwrap_or(pos2(menu::across(&ctx, seen.x), top)), seen).shrink(ROOM);
         let sheet = notice::beside(&ctx, all, above);
         let asks = notice::card_at(&ctx, all);
         let (focused, escape, beside) = ctx.input(|i| {
-            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at) && !(self.page == Page::Main && notice::on_badge(&self.updates, sheet, at)) && !asks.is_some_and(|card| card.contains(at)));
+            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at) && !(self.page == Page::Main && pull::holds(i, sheet, at)) && !(self.page == Page::Main && notice::on_badge(&self.updates, sheet, at)) && !asks.is_some_and(|card| card.contains(at)));
             (i.viewport().focused == Some(true), i.key_pressed(Key::Escape), beside)
         });
         let again = self.second_click(&ctx);
@@ -727,7 +818,7 @@ impl App {
             (self.list, self.open_at, self.page) = (None, None, Page::Main);
         }
         if escape || beside || left {
-            self.close();
+            self.close(&ctx);
         } else if !focused && self.had_focus {
             // Lost right after opening. It may come back, but if it doesn't, nothing else would ask again.
             ctx.request_repaint_after((SETTLES + Duration::from_millis(10)).saturating_sub(self.opened.elapsed()));
@@ -763,7 +854,7 @@ impl App {
                         let row = Rect::from_min_max(sheet.left_bottom() + vec2(12.0, -MARGIN - OPTION), sheet.right_bottom() - vec2(12.0, MARGIN));
                         if refused(ui, row, "Windows wouldn’t switch") {
                             platform::open_page("ms-settings:sound");
-                            self.close();
+                            self.close(&ui.ctx().clone());
                         }
                     }
                     if notice::badge(ui, sheet, &self.updates) {
@@ -777,6 +868,9 @@ impl App {
                     }
                 }
             }
+            if page == Page::Main && self.page == Page::Main && self.settings.is_none() && self.drawer == 0.0 && self.under == 0.0 && !state.refused {
+                pull::edges(ui, sheet, self.limits(), |at| notice::on_badge(&self.updates, sheet, at));
+            }
             if page == Page::Main && self.page == Page::Main && self.settings.is_none()
                 && let Some(answer) = notice::ask(ui, all, NAME, &draw)
             {
@@ -784,7 +878,7 @@ impl App {
             }
         });
         self.focus = ctx.memory(|m| m.focused());
-        if self.settings.is_some() {
+        if self.settings.is_some() || self.desk.as_ref().is_some_and(|desk| desk.shown) {
             // It's another window from the next frame on.
             return;
         }
@@ -798,22 +892,28 @@ impl App {
             ctx.request_repaint();
         }
         if !self.waiting && fits {
-            self.window.place(Some((size.x as i32, size.y as i32)));
+            pull::place(self.window, (size.x as i32, size.y as i32));
         }
     }
 
-    fn close(&mut self) {
+    fn close(&mut self, ctx: &egui::Context) {
         self.put_away();
-        if self.settings.take().is_some() {
-            self.window.gather();
+        let settings = self.settings.take().is_some();
+        if settings {
             self.ask_for_keys();
-        } else {
-            self.window.hide();
+        }
+        match &self.desk {
+            // The settings or the menu had its place.
+            Some(desk) if !desk.shown => self.show_desk(ctx, if settings { How::Front } else { How::Back }),
+            Some(_) => self.close_desk(),
+            None if settings => self.window.gather(),
+            None => self.window.hide(),
         }
         self.keep_place();
     }
 
     fn put_away(&mut self) {
+        pull::let_go();
         self.had_focus = false;
         self.updates.seen();
         self.watch(false);
@@ -828,7 +928,7 @@ impl App {
 
     /// Where sound comes out and where it goes in, each with a list to choose from.
     fn buttons(&mut self, ui: &mut egui::Ui, sheet: Rect, state: &State) {
-        let wide = (WIDTH - 2.0 * MARGIN - BESIDE) / 2.0;
+        let wide = (sheet.width() - 2.0 * MARGIN - BESIDE) / 2.0;
         for input in [false, true] {
             let left = sheet.left() + MARGIN + if input { wide + BESIDE } else { 0.0 };
             let rect = Rect::from_min_size(pos2(left, sheet.top() + MARGIN), vec2(wide, SWITCH));
@@ -882,7 +982,7 @@ impl App {
             ui.painter().with_clip_rect(seen).text(list.center(), Align2::CENTER_CENTER, words, medium(13.0), QUIET);
         }
         if self.has_level(state, input) {
-            let row = Rect::from_min_size(pos2(sheet.left(), list.bottom() + 1.0), vec2(WIDTH, ROW));
+            let row = Rect::from_min_size(pos2(sheet.left(), list.bottom() + 1.0), vec2(sheet.width(), ROW));
             let mut foot = parts::part(ui, seen);
             foot.painter().hline(seen.left() + 10.0..=seen.right() - 10.0, motion::near(ui.ctx(), list.bottom() + 2.0) + 0.5, egui::Stroke::new(1.0, white(18)));
             self.level(&mut foot, row, state, input, false, true, 1.0);
@@ -894,13 +994,13 @@ impl App {
             // Only Windows can switch it on.
             Some((_, true)) => {
                 platform::open_page("ms-settings:sound-devices");
-                self.close();
+                self.close(&ui.ctx().clone());
             }
             Some((id, false)) => {
                 self.list = None;
                 if input { self.choose_mic(id) } else { self.choose(id) }
                 if self.prefs.close_after {
-                    self.close();
+                    self.close(&ui.ctx().clone());
                 }
             }
             None => {}
@@ -913,19 +1013,26 @@ impl App {
         let kind = if input { Kind::Mic } else { state.chosen().map_or(Kind::Speakers, |o| state.face(o).kind) };
         let (key, name) = if input { ("/mic", "Microphone") } else { ("/all", "All sound") };
         let shown = Line { key, name, volume: now.volume, muted: now.muted, peak: 0.0, named, foot, own: None, late: false, open: false };
-        match (line(ui, rect, &shown, Mark::Drawing(kind), self.feel(open)), input) {
-            (Some(Change::Volume(to)), false) => {
+        if let Some(change) = line(ui, rect, &shown, Mark::Drawing(kind), self.feel(open)) {
+            self.turned_all(change, input);
+        }
+    }
+
+    /// What was done with the slider for everything, or for the microphone.
+    fn turned_all(&mut self, change: Change, input: bool) {
+        match (change, input) {
+            (Change::Volume(to), false) => {
                 self.reader.state.lock().unwrap().whole.volume = to;
                 self.reader.ask(Ask::WholeVolume(to));
             }
-            (Some(Change::Mute(on)), false) => self.silence(on),
-            (Some(Change::Volume(to)), true) => {
+            (Change::Mute(on), false) => self.silence(on),
+            (Change::Volume(to), true) => {
                 self.reader.state.lock().unwrap().talk.volume = to;
                 self.reader.ask(Ask::TalkVolume(to));
             }
-            (Some(Change::Mute(on)), true) => self.hush(Some(on)),
-            (Some(Change::Rest), false) => self.ring(Chime::Level, Duration::ZERO),
-            (Some(Change::Rest), true) | (None, _) => {}
+            (Change::Mute(on), true) => self.hush(Some(on)),
+            (Change::Rest, false) => self.ring(Chime::Level, Duration::ZERO),
+            (Change::Rest, true) => {}
         }
     }
 
@@ -934,8 +1041,9 @@ impl App {
     }
 
     fn programs(&mut self, ui: &mut egui::Ui, sheet: Rect, state: &State, open: f32) {
+        let (wide, each) = (sheet.width(), self.row());
         let top = sheet.top() + MARGIN + SWITCH + ABOVE + self.drawer;
-        let first = Rect::from_min_size(pos2(sheet.left(), top), vec2(WIDTH, ROW));
+        let first = Rect::from_min_size(pos2(sheet.left(), top), vec2(wide, each));
         if self.rows.is_empty() {
             // Nothing plays, so there's the one volume that always counts.
             return self.level(ui, first, state, false, true, false, open);
@@ -943,24 +1051,24 @@ impl App {
         if self.prefs.whole {
             self.level(ui, first, state, false, self.prefs.names, false, open);
         }
-        let list = Rect::from_min_size(first.min + vec2(0.0, self.over_all()), vec2(WIDTH, ROW * self.many() as f32 - self.tuck + self.under));
+        let list = Rect::from_min_size(first.min + vec2(0.0, self.over_all()), vec2(wide, each * self.many() as f32 - self.tuck + self.under));
         // The wheel changes volumes, but over the logos it goes through the rows. Not over the list between them.
         let logos = list.with_max_x(list.left() + 50.0);
         let open_at = self.rows.iter().position(|row| self.shown_at.as_ref() == Some(&row.key));
         let between = open_at.is_some_and(|open| {
-            let top = list.top() + ROW * (open + 1) as f32 - motion::follow(ui.ctx(), scrolled(0), self.scroll[0], motion::QUICK);
+            let top = list.top() + each * (open + 1) as f32 - motion::follow(ui.ctx(), scrolled(0), self.scroll[0], motion::QUICK);
             ui.rect_contains_pointer(list.with_min_y(top).with_max_y(top + self.under))
         });
-        let scroll = self.roll(ui, 0, sheet, list, ROW * self.rows.len() as f32 + self.under, ROW, if between { Rect::NOTHING } else { logos });
+        let scroll = self.roll(ui, 0, sheet, list, each * self.rows.len() as f32 + self.under, each, if between { Rect::NOTHING } else { logos });
         ui.scope(|ui| {
             ui.set_clip_rect(list.intersect(ui.clip_rect()));
             for (at, row) in self.rows.clone().into_iter().enumerate() {
-                let down = at as f32 * ROW + if open_at.is_some_and(|open| at > open) { self.under } else { 0.0 };
-                let rect = Rect::from_min_size(list.min + vec2(0.0, motion::near(ui.ctx(), down - scroll)), vec2(WIDTH, ROW));
+                let down = at as f32 * each + if open_at.is_some_and(|open| at > open) { self.under } else { 0.0 };
+                let rect = Rect::from_min_size(list.min + vec2(0.0, motion::near(ui.ctx(), down - scroll)), vec2(wide, each));
                 if open_at == Some(at) && self.under > 0.0 {
                     self.places_under(ui, rect, &row, state);
                 }
-                if self.far_from(0, down, ROW, scroll, list) {
+                if self.far_from(0, down, each, scroll, list) {
                     continue;
                 }
                 let id = Id::unique(("row", row.key.as_str()));
@@ -970,7 +1078,7 @@ impl App {
                 let name = place.map_or(row.name.clone(), |place| format!("{} · {place}", row.name));
                 let open_here = self.open_at.as_ref() == Some(&row.key);
                 let shown = Line { key: &row.key, name: &name, volume: row.volume, muted: row.muted, peak: row.peak, named: self.prefs.names, foot: false, own: own.map(|own| own.kind), late: row.late, open: open_here };
-                match line(ui, rect, &shown, logo.as_ref().map_or(Mark::Letter, Mark::Logo), self.feel(cascade(open, at.saturating_sub((scroll / ROW) as usize)))) {
+                match line(ui, rect, &shown, logo.as_ref().map_or(Mark::Letter, Mark::Logo), self.feel(cascade(open, at.saturating_sub((scroll / each) as usize)))) {
                     Some(Change::Volume(to)) => {
                         self.change(&row.key, |app| app.volume = to);
                         self.reader.ask(Ask::Volume(row.key.clone(), to));
@@ -987,14 +1095,14 @@ impl App {
                     self.open_at = if open_here { None } else { Some(row.key.clone()) };
                     ui.ctx().request_repaint();
                 }
-                self.reveal_from(ui.ctx(), 0, list, down, ROW, &[id.with("logo"), id.with("slider")]);
+                self.reveal_from(ui.ctx(), 0, list, down, each, &[id.with("logo"), id.with("slider")]);
             }
         });
     }
 
     /// The outputs that a program can have for itself, in a list right under its row.
     fn places_under(&mut self, ui: &mut egui::Ui, row: Rect, app: &Row, state: &State) {
-        let seen = Rect::from_min_size(pos2(row.left() + MARGIN, row.bottom()), vec2(WIDTH - 2.0 * MARGIN, (self.under - UNDER).max(0.0)));
+        let seen = Rect::from_min_size(pos2(row.left() + MARGIN, row.bottom()), vec2(row.width() - 2.0 * MARGIN, (self.under - UNDER).max(0.0)));
         ui.painter().rect_filled(seen, CornerRadius::same(11), CARD);
         let choices = state.choices_for(app.own.as_deref());
         let list = Rect::from_min_size(seen.min + Vec2::splat(AROUND), vec2(seen.width() - 2.0 * AROUND, OPTION * self.places(state) as f32));
@@ -1035,7 +1143,7 @@ impl App {
             self.open_at = None;
             self.give(&app.key, to);
             if self.prefs.close_after {
-                self.close();
+                self.close(&ui.ctx().clone());
             }
         }
     }
@@ -1107,6 +1215,7 @@ impl eframe::App for App {
             return;
         }
         self.take_events(ctx);
+        self.tend_desk(ctx);
         self.try_again(ctx);
         // The new version opens where this one was, and reads that from the file.
         if self.updates.stage() == Stage::Ready {
@@ -1400,8 +1509,10 @@ fn line(ui: &egui::Ui, rect: Rect, row: &Line, face: Mark, feel: Feel) -> Option
     if button.clicked() {
         change = Some(Change::Mute(!row.muted));
     }
-    let end = left + 286.0;
-    let track = Rect::from_min_max(pos2(left + 56.0, y - 2.5), pos2(end - if feel.numbers { 36.0 } else { 0.0 }, y + 2.5));
+    // With more room there's a place for the name between the logo and the slider.
+    let beside = if row.named || row.foot { 0.0 } else { (rect.width() - 380.0).clamp(0.0, SPELLED) };
+    let end = rect.right() - 18.0;
+    let track = Rect::from_min_max(pos2(left + 56.0 + beside, y - 2.5), pos2(end - if feel.numbers { 36.0 } else { 0.0 }, y + 2.5));
     // The knob stays inside at both ends, so it's never close to the logo or the number.
     let (first, last) = (track.left() + KNOB, track.right() - KNOB);
     let slider = ui.interact(track.expand2(vec2(9.0, 15.0)), id.with("slider"), Sense::click_and_drag());
@@ -1469,8 +1580,14 @@ fn line(ui: &egui::Ui, rect: Rect, row: &Line, face: Mark, feel: Feel) -> Option
     // The logo says enough until it's pointed at. Then the name appears over the slider, and nothing moves out of its way: a row
     // that jumps under the pointer looks broken. One that always has a name has its slider lower to begin with. The knob passes right
     // under the words, so they're as high as the row allows.
+    let spelled = ((beside - 44.0) / 16.0).clamp(0.0, 1.0);
+    if spelled > 0.0 {
+        let ink = TEXT.gamma_multiply(spelled * (1.0 - 0.5 * quiet));
+        let galley = cut(painter, row.name, 13.0, beside - 14.0, ink);
+        painter.galley(pos2(left + 56.0, motion::near(ctx, y - galley.size().y / 2.0)), galley, ink);
+    }
     let (over, lower) = if row.named { (10.0, 6.0) } else { (16.0, 0.0) };
-    let named = if row.named { 1.0 } else { motion::turn(ctx, id.with("named"), !row.foot && (row.open || pointed || button.has_focus() || slider.has_focus()), motion::QUICK) };
+    let named = if row.named { 1.0 } else { motion::turn(ctx, id.with("named"), !row.foot && spelled == 0.0 && (row.open || pointed || button.has_focus() || slider.has_focus()), motion::QUICK) };
     if named > 0.0 {
         let galley = cut(painter, row.name, 12.0, track.width(), QUIET.gamma_multiply(named));
         // They may reach a little over the row, and so over the list for the first one.

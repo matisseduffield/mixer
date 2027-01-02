@@ -69,6 +69,8 @@ pub struct Prefs {
     pub numbers: bool,
     /// How much one turn of the wheel does.
     pub step: u8,
+    /// Whether a click on the icon opens the window rather than the popup.
+    pub big: bool,
     /// Whether the popup goes once something was chosen from a list.
     pub close_after: bool,
     /// How long a program that has gone quiet stays, in seconds.
@@ -99,6 +101,7 @@ impl Default for Prefs {
             whole: false,
             numbers: true,
             step: 2,
+            big: false,
             close_after: false,
             stays: crate::mix::STAYS,
             hidden: BTreeMap::new(),
@@ -194,6 +197,9 @@ pub struct Kept {
     /// Whether the microphone was muted, so that another one is too if it takes over while Mixer is closed.
     pub hush: Option<Hush>,
     pub anchor: Option<(i32, i32)>,
+    /// Where the window was and how big, in the screen's own dots, and whether it's open. A new version opens it again.
+    pub desk: Option<(i32, i32, i32, i32)>,
+    pub up: bool,
     pub prefs: Prefs,
     /// Favourites that were plugged in elsewhere, from which id to which. The popup has a copy of `prefs` where that has to be done too.
     #[serde(skip)]
@@ -287,6 +293,8 @@ impl Kept {
         let meanwhile = std::mem::replace(self, found);
         self.prefs = std::mem::take(&mut self.prefs).after(&meanwhile.prefs);
         self.anchor = meanwhile.anchor.or(self.anchor);
+        self.desk = meanwhile.desk.or(self.desk);
+        self.up = meanwhile.up;
         self.calls.extend(meanwhile.calls);
         self.given.extend(meanwhile.given);
         for (side, half) in meanwhile.switch.into_iter().enumerate() {
@@ -308,7 +316,7 @@ impl Kept {
         }
         // One by one, so that a side that can't be read doesn't take the other along.
         let pairs = |what: &str| all[what].as_object().into_iter().flatten().filter_map(|(at, to)| Some((at.clone(), to.as_str()?.to_owned()))).collect();
-        Some(Self { switch: [0, 1].map(|side| read(all["switch"].get(side))), picked: read(all.get("picked")).unwrap_or_default(), calls: pairs("calls"), given: pairs("given"), hush: read(all.get("hush")), anchor: read(all.get("anchor")), prefs: Prefs::read(&all["prefs"]), moved: Vec::new(), unread: false, unsaved: false })
+        Some(Self { switch: [0, 1].map(|side| read(all["switch"].get(side))), picked: read(all.get("picked")).unwrap_or_default(), calls: pairs("calls"), given: pairs("given"), hush: read(all.get("hush")), anchor: read(all.get("anchor")), desk: read(all.get("desk")), up: read(all.get("up")).unwrap_or_default(), prefs: Prefs::read(&all["prefs"]), moved: Vec::new(), unread: false, unsaved: false })
     }
 
     /// Saves it, and remembers if that failed.

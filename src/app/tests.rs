@@ -22,6 +22,8 @@ pub struct Screen {
     delay: Duration,
     pub paper: Paper,
     focused: bool,
+    /// How big the big window was pulled.
+    pub wide: Vec2,
     /// What a screen reader is told.
     pub told: Option<egui::accesskit::TreeUpdate>,
 }
@@ -55,7 +57,7 @@ impl Screen {
         let (reader, asked) = Reader::still(file, state);
         let (tell, events) = mpsc::channel();
         let window = Window::of(&eframe::CreationContext::_new_kittest(ctx.clone()));
-        let mut screen = Self { ctx, app: App::with(window, reader, events), tell, asked, time: 0.0, texts: Vec::new(), whole: Vec::new(), was: Vec2::ZERO, ink: Rect::NOTHING, delay: Duration::MAX, focused: true, told: None, paper: Paper::default() };
+        let mut screen = Self { ctx, app: App::with(window, reader, events), tell, asked, time: 0.0, texts: Vec::new(), whole: Vec::new(), was: Vec2::ZERO, ink: Rect::NOTHING, delay: Duration::MAX, focused: true, wide: vec2(820.0, 460.0), told: None, paper: Paper::default() };
         screen.frame(Vec::new());
         screen
     }
@@ -68,7 +70,7 @@ impl Screen {
     }
 
     pub fn size(&self) -> Vec2 {
-        if self.app.settings.is_some() { settings::SETTINGS } else { let whole = self.app.whole(&self.app.state()); whole + vec2(0.0, self.app.above(&self.ctx, whole.y)) }
+        if self.app.settings.is_some() { settings::SETTINGS } else if self.app.desk.as_ref().is_some_and(|desk| desk.shown) { self.wide } else { let whole = self.app.whole(&self.app.state()); whole + vec2(0.0, self.app.above(&self.ctx, whole.y)) }
     }
 
     fn asks(&self) -> Vec<Ask> {
@@ -556,7 +558,7 @@ fn where_the_icon_was_pressed_is_written_down_once_it_closes() {
     };
     let after = |s: &Screen| assert!(!s.app.elsewhere && Kept::load(&s.app.reader.file).anchor.is_none());
     before(&mut s);
-    s.app.close();
+    s.app.close(&s.ctx.clone());
     after(&s);
     before(&mut s);
     s.tell.send(Event::Closed).unwrap();
@@ -565,7 +567,7 @@ fn where_the_icon_was_pressed_is_written_down_once_it_closes() {
     // Nothing is written where nothing changed.
     std::fs::remove_file(&s.app.reader.file).unwrap();
     s.open(false);
-    s.app.close();
+    s.app.close(&s.ctx.clone());
     assert!(!s.app.reader.file.exists());
     // A new version opens in the same place, and reads it from there.
     before(&mut s);
@@ -579,7 +581,7 @@ fn the_menu_can_be_opened_while_the_settings_are() {
     s.open(true);
     let menu = s.size();
     assert_eq!(s.words(), ["Settings", "Quit"]);
-    s.app.close();
+    s.app.close(&s.ctx.clone());
     s.app.open_settings(&s.ctx.clone(), settings::Section::General);
     s.wait(0.5);
     assert!(s.app.settings.is_some());
@@ -597,7 +599,7 @@ fn the_menu_answers_at_once() {
         let mut s = Screen::with(THREE);
         s.open(true);
         let row = s.texts.iter().find(|(words, _)| words == "Settings").unwrap().1.center();
-        s.app.close();
+        s.app.close(&s.ctx.clone());
         s.wait(0.2);
         s.tell.send(Event::Opened { menu: true }).unwrap();
         s.wait(0.1);
@@ -1207,7 +1209,7 @@ fn a_favourite_is_chosen_in_the_settings_and_kept() {
     s.click_on("Monitor");
     assert_eq!(s.app.reader.kept.lock().unwrap().switch[1].as_ref().unwrap().id, "c");
     assert_eq!(Kept::load(&s.app.reader.file).switch[1].as_ref().unwrap().id, "c");
-    s.app.close();
+    s.app.close(&s.ctx.clone());
     s.tell.send(Event::Swap).unwrap();
     s.frame(Vec::new());
     assert_eq!(s.asks(), [Ask::Output("c".into())]);
@@ -1311,7 +1313,7 @@ fn a_click_beside_what_is_open_only_closes_that() {
 fn a_program_is_kept_out_of_the_popup_and_comes_back() {
     let mut s = settings(settings::Section::Apps);
     s.click_on("Spotify");
-    s.app.close();
+    s.app.close(&s.ctx.clone());
     s.open(false);
     assert_eq!(s.words()[4..], ["64", "80"]);
     // It isn't playing any more, and is still there to be brought back.
@@ -1451,7 +1453,7 @@ fn everything_goes_back_only_when_asked_twice() {
     let mut s = settings(settings::Section::General);
     s.click_on("Double-click the icon to swap");
     assert!(!s.app.prefs.swap);
-    s.app.close();
+    s.app.close(&s.ctx.clone());
     s.tell.send(Event::Swap).unwrap();
     s.frame(Vec::new());
     assert!(s.asks().is_empty());
@@ -1468,7 +1470,7 @@ fn the_popup_is_the_way_the_settings_say() {
     for what in ["Always", "4", "Volume for all sound", "Show numbers", "Scroll wheel step 10", "Close after choosing"] {
         s.click_on(what);
     }
-    s.app.close();
+    s.app.close(&s.ctx.clone());
     s.open(false);
     assert_eq!(s.words()[4..], ["All sound", "Discord", "Spotify", "Steam"]);
     s.frame(vec![E::PointerMoved(at(1, 150.0)), wheel(-1.0)]);
@@ -1514,7 +1516,7 @@ fn on_a_low_screen_all_of_the_settings_are_smaller() {
     assert_eq!(s.ctx.pixels_per_point(), 2.0);
     s.app.room = |_| Some(LOW);
     s.wait(0.1);
-    s.app.close();
+    s.app.close(&s.ctx.clone());
     s.open(false);
     assert_eq!(s.ctx.pixels_per_point(), 2.0);
 }
@@ -1544,7 +1546,7 @@ fn sounds_are_off_until_somebody_turns_them_on() {
     s.click_on("Sounds Quiet");
     assert_eq!((s.app.prefs.sounds, s.app.rung.as_slice()), (1, &[Chime::Swap][..]));
     s.app.rung.clear();
-    s.app.close();
+    s.app.close(&s.ctx.clone());
     s.open(false);
     s.click(at(0, 24.0));
     s.click(at(0, 24.0));
@@ -1663,7 +1665,7 @@ fn later_leaves_it_one_press_away() {
     s.wait(0.5);
     assert!(s.words().contains(&"Mixer 9.8.7") && s.words().contains(&"Update"), "{:?}", s.words());
     // Escape goes back to the popup first.
-    s.app.close();
+    s.app.close(&s.ctx.clone());
     s.open(false);
     s.app.page = Page::News;
     s.wait(0.3);
@@ -1704,7 +1706,7 @@ fn it_asks_once_how_someone_wants_new_versions() {
         assert!(!s.words().contains(&ASKS));
         s.app.updates.pretend_new();
         for _ in 0..2 {
-            s.app.close();
+            s.app.close(&s.ctx.clone());
             s.open(false);
             assert_eq!(s.size() - small, vec2(0.0, 114.0));
             assert!(s.words().contains(&ASKS) && s.app.page == page);
@@ -1717,7 +1719,7 @@ fn it_asks_once_how_someone_wants_new_versions() {
         s.wait(0.5);
         assert_eq!((s.app.updates.on(), s.app.updates.auto()), (on, auto));
         assert!(!s.words().contains(&ASKS) && s.app.page == page);
-        s.app.close();
+        s.app.close(&s.ctx.clone());
         s.open(false);
         assert!(!s.words().contains(&ASKS) && s.size() == small);
         s.app.open_settings(&s.ctx.clone(), settings::Section::About); s.wait(0.5);
@@ -1802,7 +1804,7 @@ fn the_wheel_opens_the_settings_wherever_it_was() {
             s.open(before == 2);
         }
         if before == 3 {
-            s.app.close();
+            s.app.close(&s.ctx.clone());
         }
         s.tell.send(Event::Middle).unwrap();
         s.frame(Vec::new());
@@ -1815,5 +1817,308 @@ fn the_wheel_opens_the_settings_wherever_it_was() {
         s.tell.send(Event::Middle).unwrap();
         s.wait(1.0);
         assert!(s.app.settings.is_some() && !(s.app.settings.as_ref().unwrap().section == settings::Section::Devices), "{before}");
+    }
+}
+
+// ------------------------------------------------------------ the big window
+
+const SEVEN: &[(&str, u8)] = &[("Discord", 64), ("Spotify", 28), ("Chrome", 90), ("Steam", 80), ("Slack", 40), ("Zoom", 12), ("Starfall", 50)];
+
+/// The same with the big window open.
+fn desk(apps: &[(&str, u8)]) -> Screen {
+    let mut s = Screen::with(apps);
+    s.tell.send(Event::Big).unwrap();
+    s.wait(1.0);
+    s.asks();
+    s
+}
+
+impl Screen {
+    /// Where something is that a screen reader would be told about.
+    fn place(&self, name: &str) -> Rect {
+        let told = self.told.as_ref().expect("nothing was told");
+        let mut all = told.nodes.iter().filter(|(_, node)| node.label().is_some_and(|label| label == name)).filter_map(|(_, node)| node.bounds());
+        let at = all.next().unwrap_or_else(|| panic!("there's no {name}"));
+        Rect::from_min_max(pos2(at.x0 as f32, at.y0 as f32), pos2(at.x1 as f32, at.y1 as f32))
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.told.as_ref().is_some_and(|told| told.nodes.iter().any(|(_, node)| node.label() == Some(name)))
+    }
+
+    fn up(&self) -> bool {
+        self.app.desk.as_ref().is_some_and(|desk| desk.shown)
+    }
+}
+
+#[test]
+fn a_switch_in_the_settings_makes_it_a_window_or_the_popup_again() {
+    let mut s = Screen::with(THREE);
+    s.open(false);
+    s.app.open_settings(&s.ctx.clone(), settings::Section::General);
+    s.wait(0.5);
+    s.click_on("Opens as Window");
+    assert!(s.app.prefs.big && !s.up() && s.app.settings.is_some());
+    s.click_on("Close");
+    assert!(s.up() && s.app.watching && s.app.reader.kept.lock().unwrap().up);
+    s.wait(1.0);
+    // Those for everything first, then the programs as they were, each with its name.
+    let words = s.words();
+    assert_eq!(words[..4], ["70", "All sound", "85", "Mic"]);
+    assert_eq!(words[4..10], ["64", "Discord", "28", "Spotify", "80", "Steam"]);
+    // A press beside it or the focus going elsewhere means nothing here.
+    s.focused = false;
+    s.wait(1.0);
+    assert!(s.up() && s.app.watching);
+    // And back.
+    s.focused = true;
+    s.app.open_settings(&s.ctx.clone(), settings::Section::General);
+    s.wait(0.5);
+    s.click_on("Opens as Popup");
+    s.click_on("Close");
+    assert!(s.app.desk.is_none() && !s.app.prefs.big && !s.app.reader.kept.lock().unwrap().up);
+    // Closed by itself, it isn't brought back by another switch.
+    s.app.opens_as(true);
+    s.app.close(&s.ctx.clone());
+    s.app.close(&s.ctx.clone());
+    s.app.open_settings(&s.ctx.clone(), settings::Section::General);
+    s.app.prefs.step = 5;
+    s.app.keep_prefs();
+    s.app.close(&s.ctx.clone());
+    assert!(s.app.desk.is_none() && s.app.prefs.big);
+}
+
+#[test]
+fn a_strip_does_what_a_row_of_the_popup_does() {
+    let mut s = desk(SEVEN);
+    let slider = s.place("Spotify");
+    // Three quarters up. Its ends are half a handle further in.
+    let (top, bottom) = (slider.top() + 12.0, slider.bottom() - 12.0);
+    s.click(pos2(slider.center().x, bottom - 0.75 * (bottom - top)));
+    assert_eq!(s.asks(), [Ask::Volume("spotify.exe".into(), 75)]);
+    s.frame(vec![E::PointerMoved(s.place("Steam").center()), wheel(-1.0)]);
+    assert_eq!(s.asks(), [Ask::Volume("steam.exe".into(), 78)]);
+    s.click(s.place("Mute Discord").center());
+    assert_eq!(s.asks(), [Ask::Mute("discord.exe".into(), true)]);
+    s.wait(0.3);
+    assert!(s.words().contains(&"–") && s.has("Unmute Discord"));
+    s.click(s.place("Mute Microphone").center());
+    assert_eq!(s.asks(), [Ask::TalkMute(true)]);
+    s.frame(vec![E::PointerMoved(s.place("All sound").center()), wheel(1.0)]);
+    assert_eq!(s.asks(), [Ask::WholeVolume(72)]);
+    // With the keyboard.
+    let id = Id::unique(("row", "zoom.exe")).with("slider");
+    s.ctx.memory_mut(|m| m.request_focus(id));
+    s.wait(0.1);
+    s.key(Key::ArrowUp, Default::default());
+    s.key(Key::ArrowDown, Default::default());
+    assert_eq!(s.asks(), [Ask::Volume("zoom.exe".into(), 14), Ask::Volume("zoom.exe".into(), 12)]);
+}
+
+#[test]
+fn an_output_is_chosen_in_the_window_too_and_nothing_behind_the_list_hears_it() {
+    let mut s = desk(SEVEN);
+    s.click_on("Output: Headset Studio Headphones");
+    assert_eq!(s.app.list, Some(false));
+    // Over a slider, where nobody means that.
+    s.click(s.place("Steam").center());
+    s.wait(0.3);
+    assert!(s.asks().is_empty() && s.app.list.is_none());
+    s.click_on("Output: Headset Studio Headphones");
+    s.click_on("Input: ");
+    assert_eq!(s.app.list, Some(true), "from one straight to the other");
+    s.click_on("Headset Studio Headphones");
+    assert_eq!(s.asks(), [Ask::Input("n".into())]);
+    s.click_on("Output: Headset Studio Headphones");
+    let place = s.place("Desk Speakers Speakers").center();
+    s.click(place);
+    s.click(place);
+    s.wait(0.5);
+    assert_eq!(s.asks(), [Ask::Output("b".into())], "the second click of a double one does nothing");
+    // Escape only closes what's open.
+    s.click_on("Output: ");
+    s.key_escape();
+    assert!(s.app.list.is_none() && s.up());
+    s.key_escape();
+    assert!(s.up());
+}
+
+#[test]
+fn a_program_gets_its_own_output_in_the_window() {
+    let mut s = desk(SEVEN);
+    s.right_click(s.place("Spotify").center());
+    assert!(s.app.open_at.is_none(), "it's off at first");
+    s.app.prefs.own = true;
+    s.right_click(s.place("Spotify").center());
+    s.wait(0.3);
+    s.click_on("Desk Speakers Speakers");
+    assert_eq!(s.asks(), [Ask::Own("spotify.exe".into(), Some("b".into()))]);
+    s.wait(0.3);
+    assert!(s.words().contains(&"Desk Speakers"), "{:?}", s.words());
+    s.right_click(s.place("Spotify").center());
+    s.wait(0.3);
+    s.click_on("Same as the rest");
+    assert_eq!(s.asks(), [Ask::Own("spotify.exe".into(), None)]);
+}
+
+#[test]
+fn programs_come_and_go_in_the_window_but_never_under_a_finger() {
+    let mut s = desk(THREE);
+    let order = |s: &Screen| s.app.rows.iter().map(|row| row.name.clone()).collect::<Vec<_>>();
+    let set = |s: &Screen, names: &[&str]| {
+        let apps = Screen::with(&names.iter().map(|name| (*name, 50)).collect::<Vec<_>>()).app.state().apps;
+        s.app.reader.state.lock().unwrap().apps = apps;
+    };
+    // Whoever played last is first now, and nothing moves for that.
+    set(&s, &["Zoom", "Steam", "Discord", "Spotify"]);
+    s.wait(0.5);
+    assert_eq!(order(&s), ["Discord", "Spotify", "Steam", "Zoom"]);
+    let at = s.place("Steam").center();
+    s.frame(vec![E::PointerMoved(at), press(at, true)]);
+    set(&s, &["Zoom", "Steam"]);
+    s.wait(0.5);
+    assert_eq!(order(&s), ["Discord", "Spotify", "Steam", "Zoom"]);
+    s.frame(vec![press(at, false)]);
+    s.wait(0.5);
+    assert_eq!(order(&s), ["Steam", "Zoom"]);
+    set(&s, &[]);
+    s.wait(0.5);
+    assert!(s.words().contains(&"Apps appear here once they play"));
+}
+
+#[test]
+fn more_programs_than_fit_can_all_be_reached() {
+    let mut s = desk(SEVEN);
+    s.wide = vec2(440.0, 300.0);
+    s.wait(0.5);
+    assert!(s.has("Discord") && !s.has("Starfall"));
+    let names = s.place("Mute Discord").center();
+    for _ in 0..8 {
+        s.frame(vec![E::PointerMoved(names), wheel(-1.0)]);
+    }
+    s.wait(0.5);
+    assert!(s.asks().is_empty() && s.has("Starfall") && !s.has("Discord"));
+    let last = s.place("Starfall");
+    assert!(last.right() < 440.0, "{last:?}");
+    // And back with the keyboard.
+    for _ in 0..40 {
+        s.key(Key::Tab, egui::Modifiers::SHIFT);
+        if s.ctx.memory(|m| m.focused()) == Some(Id::unique(("row", "discord.exe")).with("logo")) {
+            break;
+        }
+    }
+    s.wait(0.5);
+    assert!(s.has("Discord"));
+}
+
+#[test]
+fn the_window_comes_back_after_its_settings_and_the_icons_menu() {
+    let mut s = desk(SEVEN);
+    s.click_on("Settings");
+    assert!(s.app.settings.is_some() && !s.up() && !s.app.watching);
+    s.click_on("Close");
+    assert!(s.app.settings.is_none() && s.up() && s.app.watching);
+    // The menu, closed again without choosing anything.
+    s.open(true);
+    assert!(!s.up() && s.words().contains(&"Quit"));
+    s.key_escape();
+    assert!(s.up());
+    s.open(true);
+    s.tell.send(Event::Closed).unwrap();
+    s.wait(0.3);
+    assert!(s.up());
+    // The wheel on the icon.
+    s.tell.send(Event::Middle).unwrap();
+    s.wait(0.3);
+    assert!(s.app.settings.is_some());
+    s.click_on("Close");
+    assert!(s.up());
+    // A double-click on the icon still swaps.
+    s.asks();
+    s.tell.send(Event::Swap).unwrap();
+    s.wait(0.3);
+    assert!(s.up() && matches!(s.asks()[..], [Ask::Output(_)]));
+    s.click_on("Close");
+    assert!(s.app.desk.is_none() && !s.app.watching && !s.app.reader.kept.lock().unwrap().up);
+    // From here on it's the popup again.
+    s.open(false);
+    assert!(s.app.desk.is_none() && s.app.watching);
+}
+
+#[test]
+fn where_the_window_was_is_kept() {
+    let s = desk(THREE);
+    {
+        let mut kept = s.app.reader.kept.lock().unwrap();
+        kept.desk = Some((-900, 40, 640, 420));
+        kept.prefs.big = true;
+        kept.save(&s.app.reader.file).unwrap();
+    }
+    let read = Kept::load(&s.app.reader.file);
+    assert_eq!((read.desk, read.up, read.prefs.big), (Some((-900, 40, 640, 420)), true, true));
+    // One from before there was a window.
+    std::fs::write(&s.app.reader.file, r#"{"anchor":[1,2],"prefs":{"rows":4}}"#).unwrap();
+    let read = Kept::load(&s.app.reader.file);
+    assert_eq!((read.desk, read.up, read.prefs.big, read.prefs.rows), (None, false, false, 4));
+}
+
+/// Anything pressed in any order, at any size.
+#[test]
+fn nothing_goes_wrong_whatever_is_pressed_in_the_window() {
+    let seed = std::env::var("SEED").ok().and_then(|seed| seed.parse().ok()).unwrap_or(7u64);
+    for round in 0..6 {
+        let mut now = seed * 1000 + round + 1;
+        let mut pick = |most: usize| {
+            now ^= now << 13;
+            now ^= now >> 7;
+            now ^= now << 17;
+            (now % most as u64) as usize
+        };
+        let mut s = desk(SEVEN);
+        s.app.prefs.own = true;
+        for _ in 0..250 {
+            let size = s.size();
+            let at = pos2(pick(size.x as usize) as f32, pick(size.y as usize) as f32);
+            match pick(12) {
+                0 => s.wide = vec2(440.0 + pick(1600) as f32, 300.0 + pick(900) as f32),
+                1 => s.right_click(at),
+                2 => s.frame(vec![E::PointerMoved(at), wheel(pick(7) as f32 - 3.0)]),
+                3 => s.key([Key::Escape, Key::Tab, Key::Enter, Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft][pick(6)], Default::default()),
+                4 => {
+                    let many = pick(8);
+                    let apps = Screen::with(&SEVEN[pick(many + 1).min(6)..many.min(7).max(pick(many + 1).min(6))].to_vec()).app.state().apps;
+                    s.app.reader.state.lock().unwrap().apps = apps;
+                }
+                5 => {
+                    let mut state = s.app.reader.state.lock().unwrap();
+                    let on = pick(2) == 0;
+                    match pick(3) {
+                        0 => state.refused = on,
+                        1 => state.mic = on.then(|| "m".into()),
+                        _ => state.current = on.then(|| "a".into()),
+                    }
+                }
+                6 => s.tell.send([Event::Big, Event::Swap, Event::Middle, Event::Opened { menu: true }, Event::Closed, Event::Shown][pick(6)]).unwrap(),
+                7 => s.wait(0.3),
+                8 if s.up() => {
+                    let to = pos2(pick(size.x as usize) as f32, pick(size.y as usize) as f32);
+                    s.frame(vec![E::PointerMoved(at), press(at, true)]);
+                    s.frame(vec![E::PointerMoved(to)]);
+                    s.frame(vec![press(to, false)]);
+                }
+                // Not Quit, which would end the test, nor what opens something of Windows'.
+                _ if s.up() => s.click(at),
+                _ => s.key_escape(),
+            }
+            if !s.up() && s.app.desk.is_none() {
+                s.tell.send(Event::Big).unwrap();
+                s.wait(0.1);
+            }
+            if s.up() {
+                // Strips that are further along are cut off at the side, so they don't count.
+                assert!(s.ink.top() > -30.0 && s.ink.bottom() < s.was.y + 30.0, "{:?} is out of {:?}", s.ink, s.was);
+            }
+            s.asks();
+        }
     }
 }
